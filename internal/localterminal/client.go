@@ -40,7 +40,7 @@ func Start(output io.Writer, rows, columns int) (*Client, error) {
 	}
 	args, promptEnvironment := shellConfiguration(filepath.Base(shell))
 	command := exec.Command(shell, args...)
-	command.Env = append(os.Environ(), append([]string{"TERM=xterm-256color"}, promptEnvironment...)...)
+	command.Env = append(os.Environ(), append([]string{"TERM=xterm-256color", "CLICOLOR=1"}, promptEnvironment...)...)
 	if home, err := os.UserHomeDir(); err == nil {
 		command.Dir = home
 	}

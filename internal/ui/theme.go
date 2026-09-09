@@ -14,7 +14,35 @@ var (
 	statusErrorColor        = color.NRGBA{R: 239, G: 68, B: 68, A: 255}
 	terminalBackgroundColor = color.NRGBA{R: 43, G: 47, B: 54, A: 255}
 	terminalForegroundColor = color.NRGBA{R: 226, G: 232, B: 240, A: 255}
+	terminalCursorColor     = color.NRGBA{R: 96, G: 165, B: 250, A: 255}
+	terminalCursorHidden    = color.NRGBA{R: 96, G: 165, B: 250, A: 0}
+	terminalANSIColors      = [...]color.Color{
+		terminalForegroundColor,
+		color.NRGBA{R: 31, G: 41, B: 55, A: 255},
+		color.NRGBA{R: 248, G: 113, B: 113, A: 255},
+		color.NRGBA{R: 74, G: 222, B: 128, A: 255},
+		color.NRGBA{R: 250, G: 204, B: 21, A: 255},
+		color.NRGBA{R: 96, G: 165, B: 250, A: 255},
+		color.NRGBA{R: 216, G: 180, B: 254, A: 255},
+		color.NRGBA{R: 34, G: 211, B: 238, A: 255},
+		color.NRGBA{R: 229, G: 231, B: 235, A: 255},
+		color.NRGBA{R: 107, G: 114, B: 128, A: 255},
+		color.NRGBA{R: 252, G: 165, B: 165, A: 255},
+		color.NRGBA{R: 134, G: 239, B: 172, A: 255},
+		color.NRGBA{R: 253, G: 224, B: 71, A: 255},
+		color.NRGBA{R: 147, G: 197, B: 253, A: 255},
+		color.NRGBA{R: 233, G: 213, B: 255, A: 255},
+		color.NRGBA{R: 103, G: 232, B: 249, A: 255},
+		color.NRGBA{R: 255, G: 255, B: 255, A: 255},
+	}
 )
+
+func terminalANSIColor(index uint8) color.Color {
+	if int(index) < len(terminalANSIColors) {
+		return terminalANSIColors[index]
+	}
+	return terminalForegroundColor
+}
 
 type appTheme struct {
 	fyne.Theme

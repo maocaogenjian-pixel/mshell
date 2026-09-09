@@ -15,3 +15,67 @@ func TestPlainTextAppliesCarriageReturnAndBackspace(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 }
+
+func TestTerminalBufferAppliesBackspaceAcrossChunks(t *testing.T) {
+	var buffer TerminalBuffer
+	buffer.Feed([]byte("[admin@host ~]% l"))
+	got := buffer.Feed([]byte("\bll"))
+	if got != "[admin@host ~]% ll" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestTerminalBufferClearScreen(t *testing.T) {
+	var buffer TerminalBuffer
+	buffer.Feed([]byte("old output\n[admin@host ~]% clear"))
+	got := buffer.Feed([]byte("\x1b[H\x1b[2J[admin@host ~]% "))
+	if got != "[admin@host ~]% " {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestTerminalBufferResetSequence(t *testing.T) {
+	var buffer TerminalBuffer
+	buffer.Feed([]byte("old output"))
+	got := buffer.Feed([]byte("\x1bcnew prompt"))
+	if got != "new prompt" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestTerminalBufferKeepsCommandWhenShellMovesToNextLine(t *testing.T) {
+	var buffer TerminalBuffer
+	buffer.Feed([]byte("[admin@host ~]% ll"))
+	got := buffer.Feed([]byte("\r\r\nfile.txt\r\n[admin@host ~]% "))
+	want := "[admin@host ~]% ll\nfile.txt\n[admin@host ~]% "
+	if got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+func TestTerminalBufferClearsToEndOfLine(t *testing.T) {
+	var buffer TerminalBuffer
+	buffer.Feed([]byte("                                                                                \r"))
+	got := buffer.Feed([]byte("[admin@host ~]% \x1b[K"))
+	if got != "[admin@host ~]% " {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestTerminalBufferPreservesANSIStyles(t *testing.T) {
+	var buffer TerminalBuffer
+	got := buffer.Feed([]byte("\x1b[31mred\x1b[0m plain \x1b[1;94mblue"))
+	if got != "red plain blue" {
+		t.Fatalf("got %q", got)
+	}
+	if buffer.Styles[0].Foreground != 2 {
+		t.Fatalf("red style = %#v", buffer.Styles[0])
+	}
+	if buffer.Styles[4] != (TerminalStyle{}) {
+		t.Fatalf("reset style = %#v", buffer.Styles[4])
+	}
+	last := buffer.Styles[len(buffer.Styles)-1]
+	if last.Foreground != 13 || !last.Bold {
+		t.Fatalf("bright blue style = %#v", last)
+	}
+}

@@ -14,6 +14,9 @@ func TestAuthenticationFieldsSwitchVisibility(t *testing.T) {
 
 	a := &application{window: w, selected: -1}
 	a.build()
+	if a.terminal.TabWidth != 8 {
+		t.Fatalf("terminal tab width = %d, want 8", a.terminal.TabWidth)
+	}
 	if !a.passwordRow.Visible() || a.keyFormRow.Visible() || a.passphraseRow.Visible() {
 		t.Fatal("password authentication fields have an unexpected initial state")
 	}
@@ -45,5 +48,12 @@ func TestShellPrompt(t *testing.T) {
 	}
 	if got := shellPrompt("deploy", "server"); got != "[deploy@server ~]$" {
 		t.Fatalf("user prompt = %q", got)
+	}
+}
+
+func TestTerminalDisplayKeepsUnderscoreVisible(t *testing.T) {
+	got := terminalDisplayText("jbr_err_pid2406.log")
+	if got != "jbrˍerrˍpid2406.log" {
+		t.Fatalf("display text = %q", got)
 	}
 }

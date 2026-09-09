@@ -36,34 +36,41 @@ type application struct {
 	sessionKind string
 	connecting  bool
 
-	list          *widget.List
-	name          *widget.Entry
-	host          *widget.Entry
-	port          *widget.Entry
-	username      *widget.Entry
-	auth          *widget.Select
-	password      *widget.Entry
-	keyPath       *widget.Entry
-	passphrase    *widget.Entry
-	passwordRow   *fyne.Container
-	keyFormRow    *fyne.Container
-	passphraseRow *fyne.Container
-	terminal      *interactiveTerminal
-	terminalCursor *canvas.Rectangle
+	list             *widget.List
+	name             *widget.Entry
+	host             *widget.Entry
+	port             *widget.Entry
+	username         *widget.Entry
+	auth             *widget.Select
+	password         *widget.Entry
+	keyPath          *widget.Entry
+	passphrase       *widget.Entry
+	passwordRow      *fyne.Container
+	keyFormRow       *fyne.Container
+	passphraseRow    *fyne.Container
+	terminal         *interactiveTerminal
+	terminalCursor   *canvas.Rectangle
 	terminalViewport *fyne.Container
-	command       *widget.Entry
-	commandPrompt *widget.Label
-	status        *widget.Label
-	statusDot     *canvas.Circle
-	connectBtn    *widget.Button
-	disconnectBtn *widget.Button
-	settingsForm  fyne.CanvasObject
-	mainSplit     *container.Split
-	terminalCard  *widget.Card
-	terminalOnly  bool
+	command          *widget.Entry
+	commandPrompt    *widget.Label
+	status           *widget.Label
+	statusDot        *canvas.Circle
+	connectBtn       *widget.Button
+	disconnectBtn    *widget.Button
+	settingsForm     fyne.CanvasObject
+	settingsDialog   *dialog.CustomDialog
+	mainSplit        *container.Split
+	terminalCard     *widget.Card
+	terminalOnly     bool
+	cursorBlinkStop  chan struct{}
+	cursorBlinkPulse chan struct{}
+	cursorBlinkClose sync.Once
 
-	outputMu sync.Mutex
-	output   strings.Builder
+	outputMu             sync.Mutex
+	output               sshclient.TerminalBuffer
+	outputQueueMu        sync.Mutex
+	outputQueue          []byte
+	outputFlushScheduled bool
 }
 
 type terminalSession interface {
@@ -80,17 +87,23 @@ func Run() {
 	fyneApp := app.NewWithID("com.mshell.client")
 	fyneApp.Settings().SetTheme(newAppTheme())
 	w := fyneApp.NewWindow("MShell - SSH 客户端")
-	a := &application{window: w, store: store, selected: -1}
+	a := &application{
+		window: w, store: store, selected: -1,
+		cursorBlinkStop: make(chan struct{}), cursorBlinkPulse: make(chan struct{}, 1),
+	}
+	a.output.MaxCharacters = maxTerminalCharacters
 	a.build()
 	if err := a.load(); err != nil {
 		a.showError(err)
 	}
 	w.Resize(fyne.NewSize(1180, 760))
 	w.SetCloseIntercept(func() {
+		a.stopCursorBlink()
 		a.closeSession()
 		w.Close()
 	})
 	fyneApp.Lifecycle().SetOnStarted(func() {
+		a.startCursorBlink()
 		// Let Fyne create the TextGrid renderer before the local PTY can emit its
 		// first prompt. TextGrid.ScrollToBottom requires that renderer.
 		time.AfterFunc(150*time.Millisecond, func() { fyne.Do(a.startLocalShell) })
@@ -116,16 +129,25 @@ func (a *application) build() {
 	keyPicker := container.NewBorder(nil, nil, nil, chooseKey, a.keyPath)
 	a.passphrase = widget.NewPasswordEntry()
 	a.passphrase.SetPlaceHolder("如私钥未加密，请留空")
-	a.passwordRow = formRow("密码", a.password)
-	a.keyFormRow = formRow("私钥", keyPicker)
-	a.passphraseRow = formRow("私钥密码", a.passphrase)
+	a.passwordRow = settingsField("密码", a.password)
+	a.keyFormRow = settingsField("私钥文件", keyPicker)
+	a.passphraseRow = settingsField("私钥密码", a.passphrase)
 
 	generalFields := container.NewGridWithColumns(2,
-		formRow("会话名称", a.name), formRow("主机", a.host),
-		formRow("端口", a.port), formRow("用户名", a.username),
+		settingsField("会话名称", a.name), settingsField("主机地址", a.host),
+		settingsField("端口", a.port), settingsField("用户名", a.username),
 	)
-	authFields := container.NewGridWithColumns(2, formRow("认证方式", a.auth), a.passwordRow)
-	form := container.NewVBox(generalFields, authFields, a.keyFormRow, a.passphraseRow)
+	authFields := container.NewGridWithColumns(2, settingsField("认证方式", a.auth), a.passwordRow)
+	form := container.NewVBox(
+		widget.NewLabelWithStyle("基本信息", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+		widget.NewSeparator(),
+		generalFields,
+		widget.NewLabelWithStyle("认证信息", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+		widget.NewSeparator(),
+		authFields,
+		a.keyFormRow,
+		a.passphraseRow,
+	)
 	a.settingsForm = container.NewPadded(form)
 
 	a.list = widget.NewList(
@@ -163,7 +185,8 @@ func (a *application) build() {
 	left := widget.NewCard("", "", sidebarContent)
 
 	a.terminal = newInteractiveTerminal(a.sendTerminalInput)
-	a.styleTerminal()
+	a.terminal.TabWidth = 8
+	a.styleTerminal("", nil)
 	a.command = widget.NewEntry()
 	a.command.SetPlaceHolder("输入命令，按 Enter 发送")
 	a.command.OnSubmitted = a.sendCommand
@@ -186,8 +209,7 @@ func (a *application) build() {
 		container.NewHBox(themeIcon(theme.ComputerIcon()), widget.NewLabelWithStyle("终端", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}), statusBox),
 		container.NewHBox(settingsBtn, clearBtn, fullScreenBtn, a.disconnectBtn, a.connectBtn), nil)
 	terminalBackground := canvas.NewRectangle(terminalBackgroundColor)
-	a.terminalCursor = canvas.NewRectangle(terminalForegroundColor)
-	a.terminalCursor.Hide()
+	a.terminalCursor = canvas.NewRectangle(terminalCursorHidden)
 	cursorLayer := container.NewWithoutLayout(a.terminalCursor)
 	a.terminalViewport = container.NewStack(terminalBackground, container.NewPadded(a.terminal), cursorLayer)
 	commandBar := container.NewBorder(nil, nil, a.commandPrompt,
@@ -332,21 +354,39 @@ func (a *application) updateAuthFields(method string) {
 		a.passphraseRow.Hide()
 		a.password.Enable()
 	}
+	a.resizeSettingsDialog()
 }
 
 func (a *application) showConnectionSettings() {
 	d := dialog.NewCustomWithoutButtons("连接设置", a.settingsForm, a.window)
-	cancelBtn := widget.NewButton("取消", d.Hide)
+	a.settingsDialog = d
+	cancelBtn := widget.NewButton("取消", func() {
+		d.Hide()
+		a.settingsDialog = nil
+	})
 	saveBtn := widget.NewButtonWithIcon("保存会话", theme.DocumentSaveIcon(), func() {
 		if a.saveCurrent() {
 			d.Hide()
+			a.settingsDialog = nil
 		}
 	})
 	saveBtn.Importance = widget.HighImportance
 	d.SetButtons([]fyne.CanvasObject{cancelBtn, saveBtn})
-	d.Resize(fyne.NewSize(780, 360))
+	d.SetIcon(theme.SettingsIcon())
+	a.resizeSettingsDialog()
 	d.Show()
 	a.window.Canvas().Focus(a.name)
+}
+
+func (a *application) resizeSettingsDialog() {
+	if a.settingsDialog == nil {
+		return
+	}
+	height := float32(330)
+	if a.auth.Selected == "私钥" {
+		height = 450
+	}
+	a.settingsDialog.Resize(fyne.NewSize(720, height))
 }
 
 func (a *application) toggleTerminalOnly(button *widget.Button) {
@@ -484,9 +524,9 @@ func (a *application) waitForDisconnect(client terminalSession, kind string) {
 		a.command.Disable()
 		a.disconnectBtn.Disable()
 		a.connectBtn.Enable()
-	if kind == "local" {
+		if kind == "local" {
 			a.setStatus("本机终端已退出")
-			a.terminalCursor.Hide()
+			a.setTerminalCursorVisible(false)
 			return
 		}
 		a.setStatus("已断开")
@@ -544,8 +584,11 @@ func (a *application) startLocalShell() {
 	a.disconnectBtn.Disable()
 	a.connectBtn.Enable()
 	a.setStatus("本机终端 · " + client.Name())
-	a.terminalCursor.Show()
-	a.updateTerminalCursor(a.output.String())
+	a.setTerminalCursorVisible(true)
+	a.outputMu.Lock()
+	cursorRow, cursorColumn := a.output.CursorPosition()
+	a.outputMu.Unlock()
+	a.updateTerminalCursorAt(cursorRow, cursorColumn)
 	a.window.Canvas().Focus(a.terminal)
 	go a.waitForDisconnect(client, "local")
 }
@@ -593,11 +636,9 @@ func (a *application) showError(err error) {
 	d.Show()
 }
 
-func formRow(title string, content fyne.CanvasObject) *fyne.Container {
+func settingsField(title string, content fyne.CanvasObject) *fyne.Container {
 	label := widget.NewLabel(title)
-	label.Alignment = fyne.TextAlignTrailing
-	labelBox := container.NewGridWrap(fyne.NewSize(96, 38), label)
-	return container.NewBorder(nil, nil, labelBox, nil, content)
+	return container.NewVBox(label, content)
 }
 
 func themeIcon(resource fyne.Resource) fyne.CanvasObject {
@@ -606,6 +647,9 @@ func themeIcon(resource fyne.Resource) fyne.CanvasObject {
 }
 
 func (a *application) clearTerminal() {
+	a.outputQueueMu.Lock()
+	a.outputQueue = nil
+	a.outputQueueMu.Unlock()
 	a.outputMu.Lock()
 	a.output.Reset()
 	a.outputMu.Unlock()
@@ -613,55 +657,164 @@ func (a *application) clearTerminal() {
 	a.updateTerminalCursor("")
 }
 
-func (a *application) styleTerminal() {
-	style := &widget.CustomTextGridStyle{
+func (a *application) styleTerminal(text string, styles []sshclient.TerminalStyle) {
+	defaultStyle := &widget.CustomTextGridStyle{
 		TextStyle: fyne.TextStyle{Monospace: true},
 		FGColor:   terminalForegroundColor,
 		BGColor:   terminalBackgroundColor,
 	}
 	for row := range a.terminal.Rows {
-		a.terminal.Rows[row].Style = style
+		a.terminal.Rows[row].Style = defaultStyle
+	}
+	styleCache := make(map[sshclient.TerminalStyle]*widget.CustomTextGridStyle)
+	row, column := 0, 0
+	for index, character := range []rune(text) {
+		if character == '\n' {
+			row++
+			column = 0
+			continue
+		}
+		if index < len(styles) && styles[index] != (sshclient.TerminalStyle{}) && row < len(a.terminal.Rows) && column < len(a.terminal.Rows[row].Cells) {
+			terminalStyle := styles[index]
+			gridStyle := styleCache[terminalStyle]
+			if gridStyle == nil {
+				foreground := terminalANSIColor(terminalStyle.Foreground)
+				gridStyle = &widget.CustomTextGridStyle{
+					TextStyle: fyne.TextStyle{Monospace: true, Bold: terminalStyle.Bold},
+					FGColor:   foreground, BGColor: terminalBackgroundColor,
+				}
+				styleCache[terminalStyle] = gridStyle
+			}
+			a.terminal.Rows[row].Cells[column].Style = gridStyle
+		}
+		column++
 	}
 	a.terminal.Refresh()
 }
 
 func (a *application) appendOutput(text string) {
-	text = sshclient.PlainText([]byte(text))
 	if text == "" {
 		return
 	}
 	a.outputMu.Lock()
-	a.output.WriteString(text)
-	value := a.output.String()
-	if len(value) > maxTerminalCharacters {
-		value = value[len(value)-maxTerminalCharacters:]
-		a.output.Reset()
-		a.output.WriteString(value)
-	}
+	value := a.output.Feed([]byte(text))
+	styles := a.output.StylesCopy()
+	cursorRow, cursorColumn := a.output.CursorPosition()
 	a.outputMu.Unlock()
-	a.terminal.SetText(value)
-	a.styleTerminal()
-	a.updateTerminalCursor(value)
+	displayValue := terminalDisplayText(value)
+	a.terminal.SetText(displayValue)
+	a.styleTerminal(displayValue, styles)
 	safeScrollToBottom(a.terminal)
+	a.updateTerminalCursorAt(cursorRow, cursorColumn)
+}
+
+// Fyne can clip the ASCII underscore glyph at some non-integer DPI scales.
+// Substitute a one-cell low macron only for rendering; the terminal buffer and
+// commands retain the original underscore rune.
+func terminalDisplayText(value string) string {
+	return strings.Map(func(character rune) rune {
+		if character == '_' {
+			return 'ˍ'
+		}
+		return character
+	}, value)
 }
 
 func (a *application) updateTerminalCursor(value string) {
-	if a.terminalCursor == nil || a.terminalViewport == nil || !a.terminalCursor.Visible() {
+	lines := strings.Split(value, "\n")
+	row := len(lines) - 1
+	column := len([]rune(lines[row]))
+	a.updateTerminalCursorAt(row, column)
+}
+
+func (a *application) updateTerminalCursorAt(row, column int) {
+	if a.terminalCursor == nil || a.terminalViewport == nil {
 		return
 	}
 	textSize := fyne.MeasureText("M", theme.Size(theme.SizeNameText), fyne.TextStyle{Monospace: true})
 	padding := theme.Size(theme.SizeNamePadding)
-	lines := strings.Split(value, "\n")
-	row := len(lines) - 1
-	column := len([]rune(lines[row]))
 	availableHeight := a.terminalViewport.Size().Height - padding*2
 	visibleRows := int(availableHeight / textSize.Height)
-	if visibleRows > 0 && row >= visibleRows {
-		row = visibleRows - 1
+	position, cellSize, ok := terminalCellPosition(a.terminal, row, column)
+	if !ok {
+		if visibleRows > 0 && row >= visibleRows {
+			row = visibleRows - 1
+		}
+		position = fyne.NewPos(float32(column)*textSize.Width, float32(row)*textSize.Height)
+		cellSize = textSize
 	}
-	a.terminalCursor.Resize(fyne.NewSize(2.5, textSize.Height))
-	a.terminalCursor.Move(fyne.NewPos(padding+float32(column)*textSize.Width, padding+float32(row)*textSize.Height))
+	x := padding + position.X - cellSize.Width*0.18
+	if x < padding {
+		x = padding
+	}
+	a.terminalCursor.Resize(fyne.NewSize(cellSize.Width*0.35, cellSize.Height))
+	a.terminalCursor.Move(fyne.NewPos(x, padding+position.Y))
+	if a.client != nil {
+		a.setTerminalCursorVisible(true)
+		select {
+		case a.cursorBlinkPulse <- struct{}{}:
+		default:
+		}
+	}
 	a.terminalCursor.Refresh()
+}
+
+func terminalCellPosition(terminal *interactiveTerminal, row, column int) (position fyne.Position, cell fyne.Size, ok bool) {
+	defer func() {
+		if recover() != nil {
+			ok = false
+		}
+	}()
+	position = terminal.PositionForCursorLocation(row, column)
+	nextColumn := terminal.PositionForCursorLocation(row, column+1)
+	nextRow := terminal.PositionForCursorLocation(row+1, column)
+	cell = fyne.NewSize(nextColumn.X-position.X, nextRow.Y-position.Y)
+	return position, cell, cell.Width > 0 && cell.Height > 0
+}
+
+func (a *application) setTerminalCursorVisible(visible bool) {
+	if a.terminalCursor == nil {
+		return
+	}
+	a.terminalCursor.FillColor = terminalCursorHidden
+	if visible {
+		a.terminalCursor.FillColor = terminalCursorColor
+	}
+	a.terminalCursor.Refresh()
+}
+
+func (a *application) startCursorBlink() {
+	go func() {
+		ticker := time.NewTicker(550 * time.Millisecond)
+		defer ticker.Stop()
+		visible := true
+		for {
+			select {
+			case <-a.cursorBlinkStop:
+				return
+			case <-a.cursorBlinkPulse:
+				visible = true
+				ticker.Reset(550 * time.Millisecond)
+				fyne.Do(func() {
+					if a.terminalCursor != nil && a.client != nil {
+						a.setTerminalCursorVisible(true)
+					}
+				})
+			case <-ticker.C:
+				visible = !visible
+				fyne.Do(func() {
+					if a.terminalCursor == nil {
+						return
+					}
+					a.setTerminalCursorVisible(a.client != nil && visible)
+				})
+			}
+		}
+	}()
+}
+
+func (a *application) stopCursorBlink() {
+	a.cursorBlinkClose.Do(func() { close(a.cursorBlinkStop) })
 }
 
 // TextGrid initializes its internal scroller lazily. PTY output can arrive
@@ -674,9 +827,34 @@ func safeScrollToBottom(terminal *interactiveTerminal) {
 type outputWriter struct{ app *application }
 
 func (w outputWriter) Write(data []byte) (int, error) {
-	copyData := append([]byte(nil), data...)
-	fyne.Do(func() { w.app.appendOutput(string(copyData)) })
+	w.app.queueOutput(data)
 	return len(data), nil
+}
+
+func (a *application) queueOutput(data []byte) {
+	if len(data) == 0 {
+		return
+	}
+	a.outputQueueMu.Lock()
+	a.outputQueue = append(a.outputQueue, data...)
+	if a.outputFlushScheduled {
+		a.outputQueueMu.Unlock()
+		return
+	}
+	a.outputFlushScheduled = true
+	a.outputQueueMu.Unlock()
+	time.AfterFunc(16*time.Millisecond, func() { fyne.Do(a.flushOutputQueue) })
+}
+
+func (a *application) flushOutputQueue() {
+	a.outputQueueMu.Lock()
+	data := append([]byte(nil), a.outputQueue...)
+	a.outputQueue = a.outputQueue[:0]
+	a.outputFlushScheduled = false
+	a.outputQueueMu.Unlock()
+	if len(data) > 0 {
+		a.appendOutput(string(data))
+	}
 }
 
 func netLabel(s config.Session) string {
