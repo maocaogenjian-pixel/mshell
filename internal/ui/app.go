@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"image/color"
 	"io"
 	"os"
 	"strconv"
@@ -51,12 +52,16 @@ type application struct {
 	terminal         *interactiveTerminal
 	terminalCursor   *canvas.Rectangle
 	terminalViewport *fyne.Container
-	command          *widget.Entry
-	commandPrompt    *widget.Label
+	quickCommands    []config.QuickCommand
+	quickCommandsBox *fyne.Container
+	connTitle        *widget.Label
 	status           *widget.Label
 	statusDot        *canvas.Circle
+	tabCloseBtn      *widget.Button
+	newTabBtn        *widget.Button
 	connectBtn       *widget.Button
 	disconnectBtn    *widget.Button
+	lastSelectTime   time.Time
 	settingsForm     fyne.CanvasObject
 	settingsDialog   *dialog.CustomDialog
 	mainSplit        *container.Split
@@ -66,6 +71,11 @@ type application struct {
 	cursorBlinkPulse chan struct{}
 	cursorBlinkClose sync.Once
 
+	tabs              []*terminalTab
+	activeTabID       string
+	tabBarBox         *fyne.Container
+	terminalContainer *fyne.Container
+
 	outputMu             sync.Mutex
 	output               sshclient.TerminalBuffer
 	outputQueueMu        sync.Mutex
@@ -73,10 +83,161 @@ type application struct {
 	outputFlushScheduled bool
 }
 
+type terminalTab struct {
+	id               string
+	title            string
+	kind             string // "local" or "ssh"
+	client           terminalSession
+	session          config.Session
+	statusDotColor   color.Color
+
+	terminal         *interactiveTerminal
+	terminalCursor   *canvas.Rectangle
+	terminalViewport *fyne.Container
+
+	outputMu             sync.Mutex
+	output               sshclient.TerminalBuffer
+	outputQueueMu        sync.Mutex
+	outputQueue          []byte
+	outputFlushScheduled bool
+}
+
+type tabOutputWriter struct {
+	app *application
+	tab *terminalTab
+}
+
+func (w tabOutputWriter) Write(data []byte) (int, error) {
+	w.app.queueTabOutput(w.tab, data)
+	return len(data), nil
+}
+
 type terminalSession interface {
 	Write([]byte) error
 	Wait() error
 	Close() error
+}
+
+type tabCloseBtn struct {
+	widget.BaseWidget
+	onTapped func()
+}
+
+func newTabCloseBtn(onTapped func()) *tabCloseBtn {
+	b := &tabCloseBtn{onTapped: onTapped}
+	b.ExtendBaseWidget(b)
+	return b
+}
+
+func (b *tabCloseBtn) Tapped(_ *fyne.PointEvent) {
+	if b.onTapped != nil {
+		b.onTapped()
+	}
+}
+
+func (b *tabCloseBtn) CreateRenderer() fyne.WidgetRenderer {
+	text := canvas.NewText("×", color.NRGBA{R: 160, G: 170, B: 185, A: 255})
+	text.TextSize = 13
+	text.TextStyle = fyne.TextStyle{Bold: true}
+	text.Alignment = fyne.TextAlignCenter
+	return &tabCloseBtnRenderer{btn: b, text: text}
+}
+
+type tabCloseBtnRenderer struct {
+	btn  *tabCloseBtn
+	text *canvas.Text
+}
+
+func (r *tabCloseBtnRenderer) Destroy() {}
+func (r *tabCloseBtnRenderer) Layout(s fyne.Size) {
+	r.text.Resize(s)
+	r.text.Move(fyne.NewPos(0, 0))
+}
+func (r *tabCloseBtnRenderer) MinSize() fyne.Size {
+	return fyne.NewSize(16, 16)
+}
+func (r *tabCloseBtnRenderer) Objects() []fyne.CanvasObject {
+	return []fyne.CanvasObject{r.text}
+}
+func (r *tabCloseBtnRenderer) Refresh() {
+	r.text.Refresh()
+}
+
+type tabItemWidget struct {
+	widget.BaseWidget
+	title    string
+	active   bool
+	dotColor color.Color
+	onSelect func()
+	onClose  func()
+}
+
+func newTabItemWidget(title string, active bool, dotColor color.Color, onSelect func(), onClose func()) *tabItemWidget {
+	w := &tabItemWidget{title: title, active: active, dotColor: dotColor, onSelect: onSelect, onClose: onClose}
+	w.ExtendBaseWidget(w)
+	return w
+}
+
+func (t *tabItemWidget) Tapped(_ *fyne.PointEvent) {
+	if t.onSelect != nil {
+		t.onSelect()
+	}
+}
+
+func (t *tabItemWidget) CreateRenderer() fyne.WidgetRenderer {
+	bg := canvas.NewRectangle(color.NRGBA{R: 26, G: 29, B: 36, A: 255})
+	bg.CornerRadius = 6
+	bg.StrokeWidth = 1
+	bg.StrokeColor = color.NRGBA{R: 45, G: 50, B: 62, A: 255}
+
+	textColor := color.NRGBA{R: 148, G: 163, B: 184, A: 255}
+	if t.active {
+		bg.FillColor = color.NRGBA{R: 44, G: 50, B: 62, A: 255}
+		bg.StrokeColor = color.NRGBA{R: 80, G: 92, B: 112, A: 255}
+		textColor = color.NRGBA{R: 248, G: 250, B: 252, A: 255}
+	}
+
+	dot := canvas.NewCircle(t.dotColor)
+	dotBox := container.NewGridWrap(fyne.NewSize(8, 8), dot)
+
+	title := canvas.NewText(t.title, textColor)
+	title.TextSize = 12
+	title.TextStyle = fyne.TextStyle{Bold: t.active}
+
+	closeBtn := newTabCloseBtn(t.onClose)
+	closeBox := container.NewGridWrap(fyne.NewSize(16, 16), closeBtn)
+
+	content := container.NewHBox(
+		container.NewCenter(dotBox),
+		title,
+		container.NewCenter(closeBox),
+	)
+	box := container.NewStack(bg, container.NewPadded(content))
+
+	return &tabItemRenderer{tab: t, bg: bg, dot: dot, title: title, box: box}
+}
+
+type tabItemRenderer struct {
+	tab   *tabItemWidget
+	bg    *canvas.Rectangle
+	dot   *canvas.Circle
+	title *canvas.Text
+	box   *fyne.Container
+}
+
+func (r *tabItemRenderer) Destroy() {}
+func (r *tabItemRenderer) Layout(s fyne.Size) {
+	r.box.Resize(s)
+	r.box.Move(fyne.NewPos(0, 0))
+}
+func (r *tabItemRenderer) MinSize() fyne.Size {
+	return r.box.MinSize()
+}
+func (r *tabItemRenderer) Objects() []fyne.CanvasObject {
+	return []fyne.CanvasObject{r.box}
+}
+func (r *tabItemRenderer) Refresh() {
+	r.box.Refresh()
 }
 
 func Run() {
@@ -180,42 +341,71 @@ func (a *application) build() {
 			widget.NewLabelWithStyle("SSH 会话", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
 			widget.NewLabel("选择或创建一个远程连接"),
 		), nil, nil)
-	sidebarActions := container.NewVBox(newBtn, container.NewGridWithColumns(2, editBtn, deleteBtn))
-	sidebarContent := container.NewBorder(sidebarHeader, sidebarActions, nil, nil, a.list)
-	left := widget.NewCard("", "", sidebarContent)
-
-	a.terminal = newInteractiveTerminal(a.sendTerminalInput)
-	a.terminal.TabWidth = 8
-	a.styleTerminal("", nil)
-	a.command = widget.NewEntry()
-	a.command.SetPlaceHolder("输入命令，按 Enter 发送")
-	a.command.OnSubmitted = a.sendCommand
-	a.command.Disable()
-	a.commandPrompt = widget.NewLabelWithStyle(localPrompt(), fyne.TextAlignLeading, fyne.TextStyle{Monospace: true})
-	a.status = widget.NewLabel("未连接")
-	a.statusDot = canvas.NewCircle(statusIdleColor)
-	statusDotBox := container.NewGridWrap(fyne.NewSize(10, 10), a.statusDot)
 	a.connectBtn = widget.NewButtonWithIcon("连接", theme.LoginIcon(), a.connect)
 	a.connectBtn.Importance = widget.HighImportance
 	a.disconnectBtn = widget.NewButtonWithIcon("断开", theme.LogoutIcon(), a.disconnect)
 	a.disconnectBtn.Disable()
-	statusBox := container.NewHBox(statusDotBox, a.status)
+	sidebarActions := container.NewVBox(
+		container.NewGridWithColumns(2, a.connectBtn, a.disconnectBtn),
+		newBtn,
+		container.NewGridWithColumns(2, editBtn, deleteBtn),
+	)
+	sidebarContent := container.NewBorder(sidebarHeader, sidebarActions, nil, nil, a.list)
+	left := widget.NewCard("", "", sidebarContent)
 
-	clearBtn := widget.NewButtonWithIcon("清空", theme.ContentClearIcon(), a.clearTerminal)
-	settingsBtn := widget.NewButtonWithIcon("连接设置", theme.SettingsIcon(), a.showConnectionSettings)
-	fullScreenBtn := widget.NewButtonWithIcon("全屏终端", theme.ViewFullScreenIcon(), nil)
+	a.quickCommandsBox = container.NewHBox()
+	if a.store != nil {
+		cmds, err := a.store.LoadQuickCommands()
+		if err == nil && len(cmds) > 0 {
+			a.quickCommands = cmds
+		} else {
+			a.quickCommands = config.DefaultQuickCommands()
+		}
+	} else {
+		a.quickCommands = config.DefaultQuickCommands()
+	}
+	a.refreshQuickCommands()
+
+	quickCommandsScroll := container.NewHScroll(a.quickCommandsBox)
+	addQuickCmdBtn := widget.NewButtonWithIcon("添加", theme.ContentAddIcon(), a.showAddQuickCommandDialog)
+	manageQuickCmdBtn := widget.NewButtonWithIcon("管理", theme.DocumentCreateIcon(), a.showManageQuickCommandsDialog)
+	quickCmdActions := container.NewHBox(addQuickCmdBtn, manageQuickCmdBtn)
+	quickCmdLabel := widget.NewLabelWithStyle("常用命令:", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	quickCommandsBar := container.NewBorder(nil, nil, quickCmdLabel, quickCmdActions, quickCommandsScroll)
+
+	a.connTitle = widget.NewLabelWithStyle("本机终端", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	a.status = widget.NewLabel("未连接")
+	a.statusDot = canvas.NewCircle(statusConnectedColor)
+
+	a.tabCloseBtn = widget.NewButtonWithIcon("", theme.CancelIcon(), a.closeActiveTerminal)
+	a.tabCloseBtn.Importance = widget.LowImportance
+
+	a.newTabBtn = widget.NewButtonWithIcon("", theme.ContentAddIcon(), func() {
+		a.newLocalTab()
+	})
+	a.newTabBtn.Importance = widget.LowImportance
+
+	fullScreenBtn := widget.NewButtonWithIcon("全屏", theme.ViewFullScreenIcon(), nil)
 	fullScreenBtn.OnTapped = func() { a.toggleTerminalOnly(fullScreenBtn) }
-	terminalHeader := container.NewBorder(nil, nil,
-		container.NewHBox(themeIcon(theme.ComputerIcon()), widget.NewLabelWithStyle("终端", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}), statusBox),
-		container.NewHBox(settingsBtn, clearBtn, fullScreenBtn, a.disconnectBtn, a.connectBtn), nil)
-	terminalBackground := canvas.NewRectangle(terminalBackgroundColor)
-	a.terminalCursor = canvas.NewRectangle(terminalCursorHidden)
-	cursorLayer := container.NewWithoutLayout(a.terminalCursor)
-	a.terminalViewport = container.NewStack(terminalBackground, container.NewPadded(a.terminal), cursorLayer)
-	commandBar := container.NewBorder(nil, nil, a.commandPrompt,
-		widget.NewButtonWithIcon("发送", theme.NavigateNextIcon(), func() { a.sendCommand(a.command.Text) }), a.command)
-	terminalPanel := container.NewBorder(terminalHeader, container.NewPadded(commandBar), nil, nil, a.terminalViewport)
+
+	a.tabBarBox = container.NewHBox()
+	tabScroll := container.NewHScroll(a.tabBarBox)
+	terminalHeader := container.NewBorder(nil, nil, tabScroll, fullScreenBtn, nil)
+
+	a.terminalContainer = container.NewStack()
+	terminalPanel := container.NewBorder(terminalHeader, container.NewPadded(quickCommandsBar), nil, nil, a.terminalContainer)
 	a.terminalCard = widget.NewCard("", "", terminalPanel)
+
+	if len(a.tabs) == 0 {
+		initialTab := a.createTab("本机终端", "local", config.Session{})
+		a.tabs = append(a.tabs, initialTab)
+		a.activeTabID = initialTab.id
+		a.terminal = initialTab.terminal
+		a.terminalCursor = initialTab.terminalCursor
+		a.terminalViewport = initialTab.terminalViewport
+		a.terminalContainer.Objects = []fyne.CanvasObject{initialTab.terminalViewport}
+	}
+	a.renderTabBar()
 
 	a.mainSplit = container.NewHSplit(left, a.terminalCard)
 	a.mainSplit.Offset = 0.27
@@ -234,6 +424,10 @@ func (a *application) load() error {
 		a.list.Select(0)
 	} else {
 		a.newSession()
+	}
+	if commands, err := a.store.LoadQuickCommands(); err == nil && len(commands) > 0 {
+		a.quickCommands = commands
+		a.refreshQuickCommands()
 	}
 	return nil
 }
@@ -255,6 +449,9 @@ func (a *application) selectSession(id widget.ListItemID) {
 	if id < 0 || id >= len(a.sessions) {
 		return
 	}
+	now := time.Now()
+	isDoubleClick := a.selected == id && now.Sub(a.lastSelectTime) < 500*time.Millisecond
+	a.lastSelectTime = now
 	a.selected = id
 	s := a.sessions[id]
 	a.name.SetText(s.Name)
@@ -269,6 +466,9 @@ func (a *application) selectSession(id widget.ListItemID) {
 	a.password.SetText("")
 	a.keyPath.SetText(s.PrivateKeyPath)
 	a.passphrase.SetText("")
+	if isDoubleClick {
+		a.connect()
+	}
 }
 
 func (a *application) formSession() (config.Session, error) {
@@ -397,7 +597,7 @@ func (a *application) toggleTerminalOnly(button *widget.Button) {
 		a.window.SetContent(container.NewPadded(a.terminalCard))
 		a.window.SetFullScreen(true)
 	} else {
-		button.SetText("全屏终端")
+		button.SetText("全屏")
 		button.SetIcon(theme.ViewFullScreenIcon())
 		a.window.SetFullScreen(false)
 		a.window.SetContent(container.NewPadded(a.mainSplit))
@@ -420,8 +620,194 @@ func (a *application) choosePrivateKey() {
 	d.Show()
 }
 
+func (a *application) activeTab() *terminalTab {
+	for _, t := range a.tabs {
+		if t.id == a.activeTabID {
+			return t
+		}
+	}
+	if len(a.tabs) > 0 {
+		return a.tabs[0]
+	}
+	return nil
+}
+
+func (a *application) getTab(id string) *terminalTab {
+	for _, t := range a.tabs {
+		if t.id == id {
+			return t
+		}
+	}
+	return nil
+}
+
+func (a *application) createTab(title string, kind string, session config.Session) *terminalTab {
+	tab := &terminalTab{
+		id:             fmt.Sprintf("tab-%d", time.Now().UnixNano()),
+		title:          title,
+		kind:           kind,
+		session:        session,
+		statusDotColor: statusConnectedColor,
+	}
+	tab.output.MaxCharacters = maxTerminalCharacters
+	tab.terminal = newInteractiveTerminal(func(data []byte) {
+		a.sendTerminalInput(data)
+	})
+	tab.terminal.TabWidth = 8
+	styleTerminalGrid(tab.terminal, "", nil)
+
+	bg := canvas.NewRectangle(terminalBackgroundColor)
+	tab.terminalCursor = canvas.NewRectangle(terminalCursorHidden)
+	cursorLayer := container.NewWithoutLayout(tab.terminalCursor)
+	tab.terminalViewport = container.NewStack(bg, container.NewPadded(tab.terminal), cursorLayer)
+	return tab
+}
+
+func (a *application) selectTab(tabID string) {
+	tab := a.getTab(tabID)
+	if tab == nil {
+		return
+	}
+	a.activeTabID = tab.id
+	a.terminal = tab.terminal
+	a.client = tab.client
+	a.sessionKind = tab.kind
+	a.terminalCursor = tab.terminalCursor
+	a.terminalViewport = tab.terminalViewport
+	if a.connTitle != nil {
+		a.connTitle.SetText(tab.title)
+	}
+	if a.statusDot != nil {
+		a.statusDot.FillColor = tab.statusDotColor
+		a.statusDot.Refresh()
+	}
+	if a.terminalContainer != nil {
+		a.terminalContainer.Objects = []fyne.CanvasObject{tab.terminalViewport}
+		a.terminalContainer.Refresh()
+	}
+	if a.window != nil && tab.terminal != nil {
+		a.window.Canvas().Focus(tab.terminal)
+	}
+	if tab.kind == "ssh" && tab.client != nil {
+		a.disconnectBtn.Enable()
+		a.connectBtn.Disable()
+	} else {
+		a.disconnectBtn.Disable()
+		a.connectBtn.Enable()
+	}
+	a.renderTabBar()
+}
+
+func (a *application) closeTab(tabID string) {
+	idx := -1
+	for i, t := range a.tabs {
+		if t.id == tabID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return
+	}
+	target := a.tabs[idx]
+	if target.client != nil {
+		_ = target.client.Close()
+	}
+
+	a.tabs = append(a.tabs[:idx], a.tabs[idx+1:]...)
+	if len(a.tabs) == 0 {
+		a.newLocalTab()
+		return
+	}
+
+	if a.activeTabID == tabID {
+		newIdx := idx
+		if newIdx >= len(a.tabs) {
+			newIdx = len(a.tabs) - 1
+		}
+		a.selectTab(a.tabs[newIdx].id)
+	} else {
+		a.renderTabBar()
+	}
+}
+
+func (a *application) closeActiveTerminal() {
+	if tab := a.activeTab(); tab != nil {
+		a.closeTab(tab.id)
+	}
+}
+
+func (a *application) renderTabBar() {
+	if a.tabBarBox == nil {
+		return
+	}
+	a.tabBarBox.Objects = nil
+
+	for _, t := range a.tabs {
+		tab := t
+		isActive := tab.id == a.activeTabID
+		item := newTabItemWidget(tab.title, isActive, tab.statusDotColor,
+			func() {
+				a.selectTab(tab.id)
+			},
+			func() {
+				a.closeTab(tab.id)
+			},
+		)
+		a.tabBarBox.Add(item)
+	}
+
+	a.tabBarBox.Add(a.newTabBtn)
+	a.tabBarBox.Refresh()
+}
+
+func (a *application) newLocalTab() {
+	localCount := 0
+	for _, t := range a.tabs {
+		if t.kind == "local" {
+			localCount++
+		}
+	}
+	title := "本机终端"
+	if localCount > 0 {
+		title = fmt.Sprintf("本机终端 %d", localCount+1)
+	}
+
+	tab := a.createTab(title, "local", config.Session{})
+	a.tabs = append(a.tabs, tab)
+	a.selectTab(tab.id)
+	a.startLocalClientForTab(tab)
+}
+
+func (a *application) startLocalClientForTab(tab *terminalTab) {
+	if tab == nil || tab.client != nil {
+		return
+	}
+	go func() {
+		client, err := localterminal.Start(tabOutputWriter{app: a, tab: tab}, 30, 100)
+		fyne.Do(func() {
+			if err != nil {
+				tab.statusDotColor = statusErrorColor
+				a.renderTabBar()
+				a.appendTabOutput(tab, "本机终端启动失败："+err.Error()+"\n")
+				a.showError(err)
+				return
+			}
+			tab.client = client
+			tab.statusDotColor = statusConnectedColor
+			if a.activeTab() == tab {
+				a.client = client
+				a.sessionKind = "local"
+				a.setTerminalCursorVisible(true)
+			}
+			a.renderTabBar()
+			go a.waitForTabDisconnect(tab, client, "local")
+		})
+	}()
+}
+
 func (a *application) connect() {
-	if a.connecting || (a.client != nil && a.sessionKind == "ssh") {
+	if a.connecting {
 		return
 	}
 	s, err := a.formSession()
@@ -429,21 +815,23 @@ func (a *application) connect() {
 		a.showError(err)
 		return
 	}
-	if a.client != nil {
-		local := a.client
-		a.client = nil
-		a.sessionKind = ""
-		_ = local.Close()
-	}
-	a.command.Disable()
 	a.connectSession(s, false)
 }
 
 func (a *application) connectSession(s config.Session, hostApproved bool) {
 	a.connecting = true
 	a.connectBtn.Disable()
-	a.setStatus("正在连接 " + netLabel(s) + " …")
-	a.appendOutput("\n--- 正在连接 " + netLabel(s) + " ---\n")
+	connName := s.Name
+	if connName == "" {
+		connName = netLabel(s)
+	}
+
+	tab := a.createTab(connName, "ssh", s)
+	tab.statusDotColor = statusConnectingColor
+	a.tabs = append(a.tabs, tab)
+	a.selectTab(tab.id)
+
+	a.appendTabOutput(tab, "\n--- 正在连接 "+netLabel(s)+" ---\n")
 	if hostApproved && a.selected >= 0 && a.selected < len(a.sessions) {
 		s.HostKeyFingerprint = a.sessions[a.selected].HostKeyFingerprint
 	}
@@ -459,7 +847,7 @@ func (a *application) connectSession(s config.Session, hostApproved bool) {
 		options.Password = a.password.Text
 	}
 	go func() {
-		client, err := sshclient.Connect(context.Background(), options, outputWriter{app: a})
+		client, err := sshclient.Connect(context.Background(), options, tabOutputWriter{app: a, tab: tab})
 		fyne.Do(func() {
 			a.connecting = false
 			if err != nil {
@@ -469,21 +857,23 @@ func (a *application) connectSession(s config.Session, hostApproved bool) {
 					a.confirmHostKey(s, unknown)
 					return
 				}
-				a.setStatus("连接失败")
-				a.appendOutput("连接失败：" + err.Error() + "\n")
+				tab.statusDotColor = statusErrorColor
+				a.appendTabOutput(tab, "连接失败："+err.Error()+"\n")
+				a.renderTabBar()
 				a.showError(err)
-				a.startLocalShell()
 				return
 			}
-			a.client = client
-			a.sessionKind = "ssh"
-			a.commandPrompt.SetText(shellPrompt(s.Username, s.Host))
-			a.connectBtn.Disable()
-			a.disconnectBtn.Enable()
-			a.command.Enable()
-			a.window.Canvas().Focus(a.terminal)
-			a.setStatus("已连接 " + netLabel(s))
-			go a.waitForDisconnect(client, "ssh")
+			tab.client = client
+			tab.statusDotColor = statusConnectedColor
+			if a.activeTab() == tab {
+				a.client = client
+				a.sessionKind = "ssh"
+				a.connectBtn.Disable()
+				a.disconnectBtn.Enable()
+				a.window.Canvas().Focus(tab.terminal)
+			}
+			a.renderTabBar()
+			go a.waitForTabDisconnect(tab, client, "ssh")
 		})
 	}()
 }
@@ -493,7 +883,7 @@ func (a *application) confirmHostKey(s config.Session, unknown *sshclient.Unknow
 	dialog.ShowConfirm("确认服务器身份", message, func(ok bool) {
 		if !ok {
 			a.setStatus("已取消连接")
-			a.startLocalShell()
+			a.closeActiveTerminal()
 			return
 		}
 		s.HostKeyFingerprint = unknown.Fingerprint
@@ -513,118 +903,110 @@ func (a *application) confirmHostKey(s config.Session, unknown *sshclient.Unknow
 	}, a.window)
 }
 
-func (a *application) waitForDisconnect(client terminalSession, kind string) {
+func (a *application) waitForTabDisconnect(tab *terminalTab, client terminalSession, kind string) {
 	err := client.Wait()
 	fyne.Do(func() {
-		if a.client != client {
+		if tab.client != client {
 			return
 		}
-		a.client = nil
-		a.sessionKind = ""
-		a.command.Disable()
-		a.disconnectBtn.Disable()
-		a.connectBtn.Enable()
-		if kind == "local" {
-			a.setStatus("本机终端已退出")
+		tab.client = nil
+		tab.statusDotColor = statusIdleColor
+		if a.activeTab() == tab {
+			a.client = nil
+			a.disconnectBtn.Disable()
+			a.connectBtn.Enable()
 			a.setTerminalCursorVisible(false)
-			return
 		}
-		a.setStatus("已断开")
-		if err != nil && !strings.Contains(err.Error(), "closed") && !strings.Contains(err.Error(), "signal: killed") {
-			a.appendOutput("\n--- 远程会话结束：" + err.Error() + " ---\n")
+		if kind == "local" {
+			a.appendTabOutput(tab, "\n--- 本机终端已退出 ---\n")
 		} else {
-			a.appendOutput("\n--- 连接已断开 ---\n")
+			if err != nil && !strings.Contains(err.Error(), "closed") && !strings.Contains(err.Error(), "signal: killed") {
+				a.appendTabOutput(tab, "\n--- 远程会话结束："+err.Error()+" ---\n")
+			} else {
+				a.appendTabOutput(tab, "\n--- 连接已断开 ---\n")
+			}
 		}
-		a.startLocalShell()
+		a.renderTabBar()
 	})
 }
 
 func (a *application) sendCommand(command string) {
 	command = strings.TrimRight(command, "\r\n")
-	if a.client == nil || command == "" {
+	if command == "" {
 		return
 	}
-	if err := a.client.Write([]byte(command + "\n")); err != nil {
+	tab := a.activeTab()
+	if tab == nil || tab.client == nil {
+		a.setStatus("未连接终端，无法执行命令")
+		return
+	}
+	if err := tab.client.Write([]byte(command + "\n")); err != nil {
 		a.showError(err)
 		return
 	}
-	a.command.SetText("")
+	if a.window != nil && tab.terminal != nil {
+		a.window.Canvas().Focus(tab.terminal)
+	}
 }
 
 func (a *application) disconnect() {
-	if a.client == nil || a.sessionKind != "ssh" {
+	tab := a.activeTab()
+	if tab == nil || tab.client == nil || tab.kind != "ssh" {
 		return
 	}
-	client := a.client
-	a.client = nil
-	a.sessionKind = ""
-	_ = client.Close()
-	a.command.Disable()
-	a.disconnectBtn.Disable()
-	a.connectBtn.Enable()
-	a.setStatus("已断开")
-	a.startLocalShell()
+	a.closeTab(tab.id)
 }
 
 func (a *application) startLocalShell() {
-	if a.client != nil || a.connecting {
+	if len(a.tabs) > 0 && a.tabs[0].kind == "local" && a.tabs[0].client == nil {
+		a.startLocalClientForTab(a.tabs[0])
 		return
 	}
-	client, err := localterminal.Start(outputWriter{app: a}, 30, 100)
-	if err != nil {
-		a.setStatus("本机终端启动失败")
-		a.appendOutput("本机终端启动失败：" + err.Error() + "\n")
-		a.showError(err)
-		return
-	}
-	a.client = client
-	a.sessionKind = "local"
-	a.commandPrompt.SetText(localPrompt())
-	a.command.Enable()
-	a.disconnectBtn.Disable()
-	a.connectBtn.Enable()
-	a.setStatus("本机终端 · " + client.Name())
-	a.setTerminalCursorVisible(true)
-	a.outputMu.Lock()
-	cursorRow, cursorColumn := a.output.CursorPosition()
-	a.outputMu.Unlock()
-	a.updateTerminalCursorAt(cursorRow, cursorColumn)
-	a.window.Canvas().Focus(a.terminal)
-	go a.waitForDisconnect(client, "local")
+	a.newLocalTab()
 }
 
 func (a *application) sendTerminalInput(data []byte) {
-	if a.client == nil || len(data) == 0 {
+	tab := a.activeTab()
+	if tab == nil || tab.client == nil || len(data) == 0 {
 		return
 	}
-	if err := a.client.Write(data); err != nil {
+	if err := tab.client.Write(data); err != nil {
 		a.setStatus("终端输入失败")
 	}
 }
 
 func (a *application) closeSession() {
-	if a.client == nil {
-		return
+	for _, t := range a.tabs {
+		if t.client != nil {
+			_ = t.client.Close()
+		}
 	}
-	client := a.client
-	a.client = nil
-	a.sessionKind = ""
-	_ = client.Close()
+}
+
+func (a *application) setConnectionTitle(title string) {
+	if a.connTitle != nil {
+		a.connTitle.SetText(title)
+	}
 }
 
 func (a *application) setStatus(message string) {
+	if a.status == nil {
+		return
+	}
 	a.status.SetText(message)
 	colour := statusIdleColor
 	switch {
-	case strings.HasPrefix(message, "已连接"):
-		colour = statusConnectedColor
-	case strings.Contains(message, "正在连接"):
-		colour = statusConnectingColor
 	case strings.Contains(message, "失败"):
 		colour = statusErrorColor
+	case strings.Contains(message, "正在连接"):
+		colour = statusConnectingColor
+	case strings.HasPrefix(message, "已连接"), a.sessionKind == "local" || a.sessionKind == "ssh":
+		colour = statusConnectedColor
 	}
-	a.statusDot.FillColor = colour
-	a.statusDot.Refresh()
+	if a.statusDot != nil {
+		a.statusDot.FillColor = colour
+		a.statusDot.Refresh()
+	}
 }
 
 func (a *application) showError(err error) {
@@ -661,7 +1043,7 @@ func (a *application) styleTerminal(text string, styles []sshclient.TerminalStyl
 	defaultStyle := &widget.CustomTextGridStyle{
 		TextStyle: fyne.TextStyle{Monospace: true},
 		FGColor:   terminalForegroundColor,
-		BGColor:   terminalBackgroundColor,
+		BGColor:   color.Transparent,
 	}
 	for row := range a.terminal.Rows {
 		a.terminal.Rows[row].Style = defaultStyle
@@ -681,7 +1063,8 @@ func (a *application) styleTerminal(text string, styles []sshclient.TerminalStyl
 				foreground := terminalANSIColor(terminalStyle.Foreground)
 				gridStyle = &widget.CustomTextGridStyle{
 					TextStyle: fyne.TextStyle{Monospace: true, Bold: terminalStyle.Bold},
-					FGColor:   foreground, BGColor: terminalBackgroundColor,
+					FGColor:   foreground,
+					BGColor:   color.Transparent,
 				}
 				styleCache[terminalStyle] = gridStyle
 			}
@@ -701,23 +1084,10 @@ func (a *application) appendOutput(text string) {
 	styles := a.output.StylesCopy()
 	cursorRow, cursorColumn := a.output.CursorPosition()
 	a.outputMu.Unlock()
-	displayValue := terminalDisplayText(value)
-	a.terminal.SetText(displayValue)
-	a.styleTerminal(displayValue, styles)
+	a.terminal.SetText(value)
+	a.styleTerminal(value, styles)
 	safeScrollToBottom(a.terminal)
 	a.updateTerminalCursorAt(cursorRow, cursorColumn)
-}
-
-// Fyne can clip the ASCII underscore glyph at some non-integer DPI scales.
-// Substitute a one-cell low macron only for rendering; the terminal buffer and
-// commands retain the original underscore rune.
-func terminalDisplayText(value string) string {
-	return strings.Map(func(character rune) rune {
-		if character == '_' {
-			return 'ˍ'
-		}
-		return character
-	}, value)
 }
 
 func (a *application) updateTerminalCursor(value string) {
@@ -882,3 +1252,202 @@ func shellPrompt(username, hostname string) string {
 }
 
 var _ io.Writer = outputWriter{}
+
+type quickCommandButton struct {
+	widget.Button
+	app     *application
+	command config.QuickCommand
+}
+
+func newQuickCommandButton(app *application, cmd config.QuickCommand) *quickCommandButton {
+	b := &quickCommandButton{app: app, command: cmd}
+	b.Text = cmd.Name
+	b.Importance = widget.LowImportance
+	b.OnTapped = func() {
+		app.sendCommand(cmd.Command)
+	}
+	b.ExtendBaseWidget(b)
+	return b
+}
+
+func (b *quickCommandButton) TappedSecondary(pe *fyne.PointEvent) {
+	if b.app == nil || b.app.window == nil {
+		return
+	}
+	menu := fyne.NewMenu("",
+		fyne.NewMenuItem("执行: "+b.command.Command, func() {
+			b.app.sendCommand(b.command.Command)
+		}),
+		fyne.NewMenuItem("编辑", func() {
+			b.app.showEditQuickCommandDialog(b.command)
+		}),
+		fyne.NewMenuItem("删除", func() {
+			b.app.deleteQuickCommand(b.command.ID)
+		}),
+	)
+	widget.ShowPopUpMenuAtPosition(menu, b.app.window.Canvas(), pe.AbsolutePosition)
+}
+
+func (a *application) refreshQuickCommands() {
+	if a.quickCommandsBox == nil {
+		return
+	}
+	a.quickCommandsBox.Objects = nil
+	for i := range a.quickCommands {
+		b := newQuickCommandButton(a, a.quickCommands[i])
+		a.quickCommandsBox.Add(b)
+	}
+	a.quickCommandsBox.Refresh()
+}
+
+func (a *application) saveQuickCommands() {
+	if a.store != nil {
+		if err := a.store.SaveQuickCommands(a.quickCommands); err != nil {
+			a.showError(err)
+		}
+	}
+}
+
+func (a *application) showAddQuickCommandDialog() {
+	nameEntry := widget.NewEntry()
+	nameEntry.SetPlaceHolder("例如：查看端口")
+	cmdEntry := widget.NewEntry()
+	cmdEntry.SetPlaceHolder("例如：netstat -tuln")
+
+	items := []*widget.FormItem{
+		widget.NewFormItem("命令名称", nameEntry),
+		widget.NewFormItem("执行命令", cmdEntry),
+	}
+
+	d := dialog.NewForm("添加常用命令", "保存", "取消", items, func(ok bool) {
+		if !ok {
+			return
+		}
+		command := strings.TrimSpace(cmdEntry.Text)
+		if command == "" {
+			return
+		}
+		name := strings.TrimSpace(nameEntry.Text)
+		if name == "" {
+			name = command
+		}
+		newCmd := config.QuickCommand{
+			ID:      fmt.Sprintf("%d", time.Now().UnixNano()),
+			Name:    name,
+			Command: command,
+		}
+		a.quickCommands = append(a.quickCommands, newCmd)
+		a.saveQuickCommands()
+		a.refreshQuickCommands()
+	}, a.window)
+	d.Resize(fyne.NewSize(420, 200))
+	d.Show()
+}
+
+func (a *application) showEditQuickCommandDialog(cmd config.QuickCommand) {
+	nameEntry := widget.NewEntry()
+	nameEntry.SetText(cmd.Name)
+	cmdEntry := widget.NewEntry()
+	cmdEntry.SetText(cmd.Command)
+
+	items := []*widget.FormItem{
+		widget.NewFormItem("命令名称", nameEntry),
+		widget.NewFormItem("执行命令", cmdEntry),
+	}
+
+	d := dialog.NewForm("编辑常用命令", "保存", "取消", items, func(ok bool) {
+		if !ok {
+			return
+		}
+		command := strings.TrimSpace(cmdEntry.Text)
+		if command == "" {
+			return
+		}
+		name := strings.TrimSpace(nameEntry.Text)
+		if name == "" {
+			name = command
+		}
+		for i := range a.quickCommands {
+			if a.quickCommands[i].ID == cmd.ID {
+				a.quickCommands[i].Name = name
+				a.quickCommands[i].Command = command
+				break
+			}
+		}
+		a.saveQuickCommands()
+		a.refreshQuickCommands()
+	}, a.window)
+	d.Resize(fyne.NewSize(420, 200))
+	d.Show()
+}
+
+func (a *application) deleteQuickCommand(id string) {
+	dialog.NewConfirm("删除常用命令", "确定要删除这条常用命令吗？", func(ok bool) {
+		if !ok {
+			return
+		}
+		filtered := make([]config.QuickCommand, 0, len(a.quickCommands))
+		for _, c := range a.quickCommands {
+			if c.ID != id {
+				filtered = append(filtered, c)
+			}
+		}
+		a.quickCommands = filtered
+		a.saveQuickCommands()
+		a.refreshQuickCommands()
+	}, a.window).Show()
+}
+
+func (a *application) showManageQuickCommandsDialog() {
+	var d *dialog.CustomDialog
+	content := container.NewStack()
+
+	var rebuild func()
+	rebuild = func() {
+		listContainer := container.NewVBox()
+		if len(a.quickCommands) == 0 {
+			listContainer.Add(widget.NewLabel("暂无常用命令，可点击下方按钮添加"))
+		} else {
+			for i := range a.quickCommands {
+				cmd := a.quickCommands[i]
+				nameLabel := widget.NewLabelWithStyle(cmd.Name, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+				cmdLabel := widget.NewLabel(cmd.Command)
+				cmdInfo := container.NewVBox(nameLabel, cmdLabel)
+
+				editBtn := widget.NewButtonWithIcon("", theme.DocumentCreateIcon(), func() {
+					if d != nil {
+						d.Hide()
+					}
+					a.showEditQuickCommandDialog(cmd)
+				})
+				delBtn := widget.NewButtonWithIcon("", theme.DeleteIcon(), func() {
+					if d != nil {
+						d.Hide()
+					}
+					a.deleteQuickCommand(cmd.ID)
+				})
+				delBtn.Importance = widget.DangerImportance
+				row := container.NewBorder(nil, nil, nil, container.NewHBox(editBtn, delBtn), cmdInfo)
+				listContainer.Add(row)
+				listContainer.Add(widget.NewSeparator())
+			}
+		}
+
+		addBtn := widget.NewButtonWithIcon("添加常用命令", theme.ContentAddIcon(), func() {
+			if d != nil {
+				d.Hide()
+			}
+			a.showAddQuickCommandDialog()
+		})
+		addBtn.Importance = widget.HighImportance
+
+		scroll := container.NewVScroll(listContainer)
+		content.Objects = []fyne.CanvasObject{container.NewBorder(nil, addBtn, nil, nil, scroll)}
+		content.Refresh()
+	}
+
+	d = dialog.NewCustom("常用命令管理", "关闭", content, a.window)
+	d.Resize(fyne.NewSize(480, 360))
+	rebuild()
+	d.Show()
+}

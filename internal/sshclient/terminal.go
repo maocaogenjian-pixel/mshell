@@ -38,40 +38,237 @@ func (b *TerminalBuffer) Feed(data []byte) string {
 	return b.Text()
 }
 
+func (b *TerminalBuffer) currentLineStart() int {
+	if b.Cursor <= 0 {
+		return 0
+	}
+	for i := b.Cursor - 1; i >= 0; i-- {
+		if b.Characters[i] == '\n' {
+			return i + 1
+		}
+	}
+	return 0
+}
+
+func (b *TerminalBuffer) currentLineEnd() int {
+	for i := b.Cursor; i < len(b.Characters); i++ {
+		if b.Characters[i] == '\n' {
+			return i
+		}
+	}
+	return len(b.Characters)
+}
+
+func (b *TerminalBuffer) cursorUp(n int) {
+	if n <= 0 {
+		n = 1
+	}
+	for i := 0; i < n; i++ {
+		start := b.currentLineStart()
+		if start == 0 {
+			return
+		}
+		prevEnd := start - 1
+		prevStart := 0
+		for j := prevEnd - 1; j >= 0; j-- {
+			if b.Characters[j] == '\n' {
+				prevStart = j + 1
+				break
+			}
+		}
+		col := b.Cursor - start
+		prevLen := prevEnd - prevStart
+		if col > prevLen {
+			col = prevLen
+		}
+		b.Cursor = prevStart + col
+	}
+}
+
+func (b *TerminalBuffer) cursorDown(n int) {
+	if n <= 0 {
+		n = 1
+	}
+	for i := 0; i < n; i++ {
+		end := b.currentLineEnd()
+		if end >= len(b.Characters) {
+			return
+		}
+		nextStart := end + 1
+		nextEnd := len(b.Characters)
+		for j := nextStart; j < len(b.Characters); j++ {
+			if b.Characters[j] == '\n' {
+				nextEnd = j
+				break
+			}
+		}
+		col := b.Cursor - b.currentLineStart()
+		nextLen := nextEnd - nextStart
+		if col > nextLen {
+			col = nextLen
+		}
+		b.Cursor = nextStart + col
+	}
+}
+
+func (b *TerminalBuffer) cursorForward(n int) {
+	if n <= 0 {
+		n = 1
+	}
+	end := b.currentLineEnd()
+	b.Cursor += n
+	if b.Cursor > end {
+		b.Cursor = end
+	}
+}
+
+func (b *TerminalBuffer) cursorBackward(n int) {
+	if n <= 0 {
+		n = 1
+	}
+	start := b.currentLineStart()
+	b.Cursor -= n
+	if b.Cursor < start {
+		b.Cursor = start
+	}
+}
+
+func (b *TerminalBuffer) cursorHorizontalAbsolute(col int) {
+	if col < 1 {
+		col = 1
+	}
+	start := b.currentLineStart()
+	end := b.currentLineEnd()
+	target := start + (col - 1)
+	if target > end {
+		spaces := make([]rune, target-end)
+		for i := range spaces {
+			spaces[i] = ' '
+		}
+		styles := make([]TerminalStyle, len(spaces))
+		b.Characters = append(b.Characters[:end], append(spaces, b.Characters[end:]...)...)
+		b.Styles = append(b.Styles[:end], append(styles, b.Styles[end:]...)...)
+	}
+	b.Cursor = target
+}
+
+func (b *TerminalBuffer) setCursorPosition(row, col int) {
+	if row < 1 {
+		row = 1
+	}
+	if col < 1 {
+		col = 1
+	}
+	currRow := 1
+	start := 0
+	for i, r := range b.Characters {
+		if currRow == row {
+			start = i
+			break
+		}
+		if r == '\n' {
+			currRow++
+			start = i + 1
+		}
+	}
+	end := len(b.Characters)
+	for i := start; i < len(b.Characters); i++ {
+		if b.Characters[i] == '\n' {
+			end = i
+			break
+		}
+	}
+	target := start + (col - 1)
+	if target > end {
+		target = end
+	}
+	b.Cursor = target
+}
+
+func (b *TerminalBuffer) deleteCharacters(n int) {
+	if n <= 0 {
+		n = 1
+	}
+	end := b.currentLineEnd()
+	if b.Cursor >= end {
+		return
+	}
+	deleteEnd := b.Cursor + n
+	if deleteEnd > end {
+		deleteEnd = end
+	}
+	b.Characters = append(b.Characters[:b.Cursor], b.Characters[deleteEnd:]...)
+	b.Styles = append(b.Styles[:b.Cursor], b.Styles[deleteEnd:]...)
+}
+
+func (b *TerminalBuffer) insertBlankCharacters(n int) {
+	if n <= 0 {
+		n = 1
+	}
+	spaces := make([]rune, n)
+	for i := range spaces {
+		spaces[i] = ' '
+	}
+	styles := make([]TerminalStyle, n)
+	for i := range styles {
+		styles[i] = b.CurrentStyle
+	}
+	b.Characters = append(b.Characters[:b.Cursor], append(spaces, b.Characters[b.Cursor:]...)...)
+	b.Styles = append(b.Styles[:b.Cursor], append(styles, b.Styles[b.Cursor:]...)...)
+}
+
+func parseParam(param string, defaultVal int) int {
+	if param == "" {
+		return defaultVal
+	}
+	val, err := strconv.Atoi(param)
+	if err != nil || val <= 0 {
+		return defaultVal
+	}
+	return val
+}
+
 func (b *TerminalBuffer) feedText(data []byte) {
 	runes := []rune(string(data))
 	for index := 0; index < len(runes); index++ {
-		switch runes[index] {
-		case '\x00':
+		r := runes[index]
+		if r < 32 && r != '\r' && r != '\n' && r != '\t' && r != '\b' {
 			continue
+		}
+		switch r {
 		case '\r':
 			if index+1 < len(runes) && runes[index+1] == '\n' {
 				b.newLine()
 				index++
 				continue
 			}
-			b.Cursor = b.LineStart
+			b.Cursor = b.currentLineStart()
 		case '\b':
-			if b.Cursor > b.LineStart {
+			if b.Cursor > b.currentLineStart() {
 				b.Cursor--
 			}
 		case '\n':
 			b.newLine()
 		case '\t':
-			spaces := 8 - ((b.Cursor - b.LineStart) % 8)
+			spaces := 8 - ((b.Cursor - b.currentLineStart()) % 8)
 			for range spaces {
 				b.writeRune(' ')
 			}
 		default:
-			b.writeRune(runes[index])
+			b.writeRune(r)
 		}
 	}
 }
 
 func (b *TerminalBuffer) writeRune(value rune) {
 	if b.Cursor < len(b.Characters) {
-		b.Characters[b.Cursor] = value
-		b.Styles[b.Cursor] = b.CurrentStyle
+		if b.Characters[b.Cursor] == '\n' {
+			b.Characters = append(b.Characters[:b.Cursor], append([]rune{value}, b.Characters[b.Cursor:]...)...)
+			b.Styles = append(b.Styles[:b.Cursor], append([]TerminalStyle{b.CurrentStyle}, b.Styles[b.Cursor:]...)...)
+		} else {
+			b.Characters[b.Cursor] = value
+			b.Styles[b.Cursor] = b.CurrentStyle
+		}
 	} else {
 		b.Characters = append(b.Characters, value)
 		b.Styles = append(b.Styles, b.CurrentStyle)
@@ -87,8 +284,13 @@ func (b *TerminalBuffer) newLine() {
 }
 
 func (b *TerminalBuffer) feedEscape(sequence []byte) {
-	if string(sequence) == "\x1bc" {
+	seqStr := string(sequence)
+	if seqStr == "\x1bc" {
 		b.Reset()
+		return
+	}
+	if seqStr == "\x1bM" {
+		b.cursorUp(1)
 		return
 	}
 	if len(sequence) < 3 || sequence[0] != '\x1b' || sequence[1] != '[' {
@@ -100,13 +302,46 @@ func (b *TerminalBuffer) feedEscape(sequence []byte) {
 	case 'm':
 		b.applySGR(parameters)
 	case 'K':
-		if parameters == "" || parameters == "0" {
+		switch parameters {
+		case "", "0":
 			b.eraseToEndOfLine()
+		case "1":
+			b.eraseToStartOfLine()
+		case "2":
+			b.eraseEntireLine()
 		}
 	case 'J':
-		if parameters == "2" || parameters == "3" {
+		switch parameters {
+		case "", "0":
+			b.eraseToEndOfDisplay()
+		case "2", "3":
 			b.clearContent()
 		}
+	case 'A':
+		b.cursorUp(parseParam(parameters, 1))
+	case 'B':
+		b.cursorDown(parseParam(parameters, 1))
+	case 'C':
+		b.cursorForward(parseParam(parameters, 1))
+	case 'D':
+		b.cursorBackward(parseParam(parameters, 1))
+	case 'G':
+		b.cursorHorizontalAbsolute(parseParam(parameters, 1))
+	case 'H', 'f':
+		parts := strings.Split(parameters, ";")
+		row := 1
+		col := 1
+		if len(parts) >= 1 && parts[0] != "" {
+			row = parseParam(parts[0], 1)
+		}
+		if len(parts) >= 2 && parts[1] != "" {
+			col = parseParam(parts[1], 1)
+		}
+		b.setCursorPosition(row, col)
+	case 'P':
+		b.deleteCharacters(parseParam(parameters, 1))
+	case '@':
+		b.insertBlankCharacters(parseParam(parameters, 1))
 	}
 }
 
@@ -137,6 +372,30 @@ func (b *TerminalBuffer) applySGR(parameters string) {
 }
 
 func (b *TerminalBuffer) eraseToEndOfLine() {
+	end := b.currentLineEnd()
+	if b.Cursor < end {
+		b.Characters = append(b.Characters[:b.Cursor], b.Characters[end:]...)
+		b.Styles = append(b.Styles[:b.Cursor], b.Styles[end:]...)
+	}
+}
+
+func (b *TerminalBuffer) eraseToStartOfLine() {
+	start := b.currentLineStart()
+	for i := start; i < b.Cursor && i < len(b.Characters); i++ {
+		b.Characters[i] = ' '
+		b.Styles[i] = b.CurrentStyle
+	}
+}
+
+func (b *TerminalBuffer) eraseEntireLine() {
+	start := b.currentLineStart()
+	end := b.currentLineEnd()
+	b.Characters = append(b.Characters[:start], b.Characters[end:]...)
+	b.Styles = append(b.Styles[:start], b.Styles[end:]...)
+	b.Cursor = start
+}
+
+func (b *TerminalBuffer) eraseToEndOfDisplay() {
 	if b.Cursor < len(b.Characters) {
 		b.Characters = b.Characters[:b.Cursor]
 		b.Styles = b.Styles[:b.Cursor]
@@ -179,7 +438,7 @@ func (b *TerminalBuffer) CursorPosition() (row, column int) {
 			row++
 		}
 	}
-	return row, b.Cursor - b.LineStart
+	return row, b.Cursor - b.currentLineStart()
 }
 
 func (b *TerminalBuffer) Reset() {

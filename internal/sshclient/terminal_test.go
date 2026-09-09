@@ -79,3 +79,35 @@ func TestTerminalBufferPreservesANSIStyles(t *testing.T) {
 		t.Fatalf("bright blue style = %#v", last)
 	}
 }
+
+func TestTerminalBufferIgnoresBellAndControlChars(t *testing.T) {
+	var buffer TerminalBuffer
+	got := buffer.Feed([]byte("[admin@host ~]% cd D\a\x00\x07o\a"))
+	want := "[admin@host ~]% cd Do"
+	if got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+func TestTerminalBufferCursorUpAndRedraw(t *testing.T) {
+	var buffer TerminalBuffer
+	buffer.Feed([]byte("line1\nline2"))
+	buffer.Feed([]byte("\x1b[A\rnewline1"))
+	got := buffer.Text()
+	want := "newline1\nline2"
+	if got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+func TestTerminalBufferEraseToEndOfDisplay(t *testing.T) {
+	var buffer TerminalBuffer
+	buffer.Feed([]byte("[admin@host ~]% cd D\nDocuments/\nDownloads/"))
+	// Move cursor up 2 lines, carriage return, and erase to end of display
+	buffer.Feed([]byte("\x1b[2A\r\x1b[J[admin@host ~]% cd Documents/"))
+	got := buffer.Text()
+	want := "[admin@host ~]% cd Documents/"
+	if got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
