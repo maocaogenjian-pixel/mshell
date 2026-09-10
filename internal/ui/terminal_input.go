@@ -12,7 +12,9 @@ import (
 // TextGrid while retaining its scrolling and rendering behaviour.
 type interactiveTerminal struct {
 	widget.TextGrid
-	onInput func([]byte)
+	onInput  func([]byte)
+	onResize func(fyne.Size)
+	onEscape func() bool
 }
 
 func newInteractiveTerminal(onInput func([]byte)) *interactiveTerminal {
@@ -29,6 +31,13 @@ func (t *interactiveTerminal) FocusGained() {}
 
 func (t *interactiveTerminal) FocusLost() {}
 
+func (t *interactiveTerminal) Resize(size fyne.Size) {
+	t.TextGrid.Resize(size)
+	if t.onResize != nil {
+		t.onResize(size)
+	}
+}
+
 func (t *interactiveTerminal) Tapped(_ *fyne.PointEvent) {
 	if canvas := fyne.CurrentApp().Driver().CanvasForObject(t); canvas != nil {
 		canvas.Focus(t)
@@ -42,6 +51,9 @@ func (t *interactiveTerminal) TypedRune(value rune) {
 }
 
 func (t *interactiveTerminal) TypedKey(event *fyne.KeyEvent) {
+	if event.Name == fyne.KeyEscape && t.onEscape != nil && t.onEscape() {
+		return
+	}
 	sequences := map[fyne.KeyName]string{
 		fyne.KeyReturn:    "\r",
 		fyne.KeyEnter:     "\r",
@@ -93,6 +105,16 @@ func (t *interactiveTerminal) TypedShortcut(shortcut fyne.Shortcut) {
 func modifiedKeySequence(key fyne.KeyName, modifiers fyne.KeyModifier) string {
 	if key == fyne.KeyTab && modifiers&fyne.KeyModifierShift != 0 {
 		return "\x1b[Z"
+	}
+	// Some desktop drivers deliver Shift+letter as a shortcut instead of a
+	// TypedRune event. Linux top expects uppercase P/M for CPU/memory sorting.
+	if modifiers == fyne.KeyModifierShift {
+		switch key {
+		case fyne.KeyP:
+			return "P"
+		case fyne.KeyM:
+			return "M"
+		}
 	}
 	modifierCode := 1
 	if modifiers&fyne.KeyModifierShift != 0 {

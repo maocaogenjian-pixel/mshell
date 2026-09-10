@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-var ansiSequence = regexp.MustCompile(`\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\)|c|[@-_])`)
+var ansiSequence = regexp.MustCompile(`\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\)|\([0-2A-Z]|[=>]|c|[@-_])`)
 
 // TerminalStyle contains the common SGR attributes supported by the UI.
 // Foreground is 0 for default, 1-8 for ANSI colors and 9-16 for bright colors.
@@ -17,12 +17,18 @@ type TerminalStyle struct {
 
 // TerminalBuffer applies terminal control output across multiple chunks.
 type TerminalBuffer struct {
-	Characters    []rune
-	Styles        []TerminalStyle
-	LineStart     int
-	Cursor        int
-	MaxCharacters int
-	CurrentStyle  TerminalStyle
+	Characters      []rune
+	Styles          []TerminalStyle
+	LineStart       int
+	Cursor          int
+	MaxCharacters   int
+	CurrentStyle    TerminalStyle
+	AlternateScreen bool
+	savedCharacters []rune
+	savedStyles     []TerminalStyle
+	savedCursor     int
+	savedLineStart  int
+	savedStyle      TerminalStyle
 }
 
 func (b *TerminalBuffer) Feed(data []byte) string {
@@ -55,6 +61,42 @@ func (b *TerminalBuffer) currentLineEnd() int {
 		if b.Characters[i] == '\n' {
 			return i
 		}
+	}
+	return len(b.Characters)
+}
+
+func (b *TerminalBuffer) currentRow() int {
+	row := 1
+	for i := 0; i < b.Cursor && i < len(b.Characters); i++ {
+		if b.Characters[i] == '\n' {
+			row++
+		}
+	}
+	return row
+}
+
+// lineStartForRow returns the start of a one-based terminal row. Missing rows
+// are materialized so cursor-addressed programs can draw into a blank screen.
+func (b *TerminalBuffer) lineStartForRow(row int) int {
+	if row < 1 {
+		row = 1
+	}
+	currentRow := 1
+	if row == currentRow {
+		return 0
+	}
+	for i, character := range b.Characters {
+		if character == '\n' {
+			currentRow++
+			if currentRow == row {
+				return i + 1
+			}
+		}
+	}
+	for currentRow < row {
+		b.Characters = append(b.Characters, '\n')
+		b.Styles = append(b.Styles, TerminalStyle{})
+		currentRow++
 	}
 	return len(b.Characters)
 }
@@ -159,18 +201,7 @@ func (b *TerminalBuffer) setCursorPosition(row, col int) {
 	if col < 1 {
 		col = 1
 	}
-	currRow := 1
-	start := 0
-	for i, r := range b.Characters {
-		if currRow == row {
-			start = i
-			break
-		}
-		if r == '\n' {
-			currRow++
-			start = i + 1
-		}
-	}
+	start := b.lineStartForRow(row)
 	end := len(b.Characters)
 	for i := start; i < len(b.Characters); i++ {
 		if b.Characters[i] == '\n' {
@@ -180,9 +211,16 @@ func (b *TerminalBuffer) setCursorPosition(row, col int) {
 	}
 	target := start + (col - 1)
 	if target > end {
-		target = end
+		spaces := make([]rune, target-end)
+		for i := range spaces {
+			spaces[i] = ' '
+		}
+		styles := make([]TerminalStyle, len(spaces))
+		b.Characters = append(b.Characters[:end], append(spaces, b.Characters[end:]...)...)
+		b.Styles = append(b.Styles[:end], append(styles, b.Styles[end:]...)...)
 	}
 	b.Cursor = target
+	b.LineStart = start
 }
 
 func (b *TerminalBuffer) deleteCharacters(n int) {
@@ -277,10 +315,8 @@ func (b *TerminalBuffer) writeRune(value rune) {
 }
 
 func (b *TerminalBuffer) newLine() {
-	b.Characters = append(b.Characters, '\n')
-	b.Styles = append(b.Styles, TerminalStyle{})
-	b.LineStart = len(b.Characters)
-	b.Cursor = b.LineStart
+	row := b.currentRow()
+	b.setCursorPosition(row+1, 1)
 }
 
 func (b *TerminalBuffer) feedEscape(sequence []byte) {
@@ -298,6 +334,10 @@ func (b *TerminalBuffer) feedEscape(sequence []byte) {
 	}
 	final := sequence[len(sequence)-1]
 	parameters := string(sequence[2 : len(sequence)-1])
+	if strings.HasPrefix(parameters, "?") {
+		b.applyPrivateMode(strings.TrimPrefix(parameters, "?"), final)
+		return
+	}
 	switch final {
 	case 'm':
 		b.applySGR(parameters)
@@ -327,6 +367,12 @@ func (b *TerminalBuffer) feedEscape(sequence []byte) {
 		b.cursorBackward(parseParam(parameters, 1))
 	case 'G':
 		b.cursorHorizontalAbsolute(parseParam(parameters, 1))
+	case 'd':
+		b.setCursorPosition(parseParam(parameters, 1), b.Cursor-b.currentLineStart()+1)
+	case 'E':
+		b.setCursorPosition(b.currentRow()+parseParam(parameters, 1), 1)
+	case 'F':
+		b.setCursorPosition(b.currentRow()-parseParam(parameters, 1), 1)
 	case 'H', 'f':
 		parts := strings.Split(parameters, ";")
 		row := 1
@@ -342,6 +388,37 @@ func (b *TerminalBuffer) feedEscape(sequence []byte) {
 		b.deleteCharacters(parseParam(parameters, 1))
 	case '@':
 		b.insertBlankCharacters(parseParam(parameters, 1))
+	}
+}
+
+func (b *TerminalBuffer) applyPrivateMode(parameters string, final byte) {
+	if parameters != "1049" {
+		return
+	}
+	switch final {
+	case 'h':
+		if b.AlternateScreen {
+			return
+		}
+		b.savedCharacters = append([]rune(nil), b.Characters...)
+		b.savedStyles = append([]TerminalStyle(nil), b.Styles...)
+		b.savedCursor = b.Cursor
+		b.savedLineStart = b.LineStart
+		b.savedStyle = b.CurrentStyle
+		b.clearContent()
+		b.AlternateScreen = true
+	case 'l':
+		if !b.AlternateScreen {
+			return
+		}
+		b.Characters = b.savedCharacters
+		b.Styles = b.savedStyles
+		b.Cursor = b.savedCursor
+		b.LineStart = b.savedLineStart
+		b.CurrentStyle = b.savedStyle
+		b.savedCharacters = nil
+		b.savedStyles = nil
+		b.AlternateScreen = false
 	}
 }
 
@@ -444,7 +521,12 @@ func (b *TerminalBuffer) CursorPosition() (row, column int) {
 func (b *TerminalBuffer) Reset() {
 	b.clearContent()
 	b.CurrentStyle = TerminalStyle{}
+	b.AlternateScreen = false
+	b.savedCharacters = nil
+	b.savedStyles = nil
 }
+
+func (b *TerminalBuffer) IsAlternateScreen() bool { return b.AlternateScreen }
 
 func PlainText(data []byte) string {
 	var buffer TerminalBuffer

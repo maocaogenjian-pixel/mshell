@@ -66,6 +66,7 @@ type application struct {
 	settingsDialog   *dialog.CustomDialog
 	mainSplit        *container.Split
 	terminalCard     *widget.Card
+	fullScreenBtn    *widget.Button
 	terminalOnly     bool
 	cursorBlinkStop  chan struct{}
 	cursorBlinkPulse chan struct{}
@@ -84,12 +85,12 @@ type application struct {
 }
 
 type terminalTab struct {
-	id               string
-	title            string
-	kind             string // "local" or "ssh"
-	client           terminalSession
-	session          config.Session
-	statusDotColor   color.Color
+	id             string
+	title          string
+	kind           string // "local" or "ssh"
+	client         terminalSession
+	session        config.Session
+	statusDotColor color.Color
 
 	terminal         *interactiveTerminal
 	terminalCursor   *canvas.Rectangle
@@ -100,6 +101,13 @@ type terminalTab struct {
 	outputQueueMu        sync.Mutex
 	outputQueue          []byte
 	outputFlushScheduled bool
+
+	resizeMu       sync.Mutex
+	resizeTimer    *time.Timer
+	desiredRows    int
+	desiredColumns int
+	appliedRows    int
+	appliedColumns int
 }
 
 type tabOutputWriter struct {
@@ -114,6 +122,7 @@ func (w tabOutputWriter) Write(data []byte) (int, error) {
 
 type terminalSession interface {
 	Write([]byte) error
+	Resize(rows, columns int) error
 	Wait() error
 	Close() error
 }
@@ -168,12 +177,21 @@ type tabItemWidget struct {
 	title    string
 	active   bool
 	dotColor color.Color
+	textSize fyne.Size
 	onSelect func()
 	onClose  func()
 }
 
 func newTabItemWidget(title string, active bool, dotColor color.Color, onSelect func(), onClose func()) *tabItemWidget {
-	w := &tabItemWidget{title: title, active: active, dotColor: dotColor, onSelect: onSelect, onClose: onClose}
+	ts := fyne.MeasureText(title, 12, fyne.TextStyle{Bold: active})
+	w := &tabItemWidget{
+		title:    title,
+		active:   active,
+		dotColor: dotColor,
+		textSize: ts,
+		onSelect: onSelect,
+		onClose:  onClose,
+	}
 	w.ExtendBaseWidget(w)
 	return w
 }
@@ -207,37 +225,68 @@ func (t *tabItemWidget) CreateRenderer() fyne.WidgetRenderer {
 	closeBtn := newTabCloseBtn(t.onClose)
 	closeBox := container.NewGridWrap(fyne.NewSize(16, 16), closeBtn)
 
-	content := container.NewHBox(
-		container.NewCenter(dotBox),
-		title,
-		container.NewCenter(closeBox),
-	)
-	box := container.NewStack(bg, container.NewPadded(content))
-
-	return &tabItemRenderer{tab: t, bg: bg, dot: dot, title: title, box: box}
+	return &tabItemRenderer{
+		tab:      t,
+		bg:       bg,
+		dotBox:   dotBox,
+		title:    title,
+		closeBox: closeBox,
+	}
 }
 
 type tabItemRenderer struct {
-	tab   *tabItemWidget
-	bg    *canvas.Rectangle
-	dot   *canvas.Circle
-	title *canvas.Text
-	box   *fyne.Container
+	tab      *tabItemWidget
+	bg       *canvas.Rectangle
+	dotBox   *fyne.Container
+	title    *canvas.Text
+	closeBox *fyne.Container
 }
 
 func (r *tabItemRenderer) Destroy() {}
+
 func (r *tabItemRenderer) Layout(s fyne.Size) {
-	r.box.Resize(s)
-	r.box.Move(fyne.NewPos(0, 0))
+	r.bg.Resize(s)
+	r.bg.Move(fyne.NewPos(0, 0))
+
+	dotSize := fyne.NewSize(8, 8)
+	r.dotBox.Resize(dotSize)
+	r.dotBox.Move(fyne.NewPos(10, (s.Height-dotSize.Height)/2))
+
+	textSize := r.tab.textSize
+	r.title.Resize(textSize)
+	r.title.Move(fyne.NewPos(24, (s.Height-textSize.Height)/2))
+
+	closeSize := fyne.NewSize(16, 16)
+	r.closeBox.Resize(closeSize)
+	r.closeBox.Move(fyne.NewPos(s.Width-closeSize.Width-6, (s.Height-closeSize.Height)/2))
 }
+
 func (r *tabItemRenderer) MinSize() fyne.Size {
-	return r.box.MinSize()
+	w := 10 + 8 + 6 + r.tab.textSize.Width + 8 + 16 + 8
+	return fyne.NewSize(w, 28)
 }
+
 func (r *tabItemRenderer) Objects() []fyne.CanvasObject {
-	return []fyne.CanvasObject{r.box}
+	return []fyne.CanvasObject{r.bg, r.dotBox, r.title, r.closeBox}
 }
+
 func (r *tabItemRenderer) Refresh() {
-	r.box.Refresh()
+	if r.tab.active {
+		r.bg.FillColor = color.NRGBA{R: 44, G: 50, B: 62, A: 255}
+		r.bg.StrokeColor = color.NRGBA{R: 80, G: 92, B: 112, A: 255}
+		r.title.Color = color.NRGBA{R: 248, G: 250, B: 252, A: 255}
+		r.title.TextStyle = fyne.TextStyle{Bold: true}
+	} else {
+		r.bg.FillColor = color.NRGBA{R: 26, G: 29, B: 36, A: 255}
+		r.bg.StrokeColor = color.NRGBA{R: 45, G: 50, B: 62, A: 255}
+		r.title.Color = color.NRGBA{R: 148, G: 163, B: 184, A: 255}
+		r.title.TextStyle = fyne.TextStyle{Bold: false}
+	}
+	r.title.Text = r.tab.title
+	r.bg.Refresh()
+	r.title.Refresh()
+	r.dotBox.Refresh()
+	r.closeBox.Refresh()
 }
 
 func Run() {
@@ -385,12 +434,12 @@ func (a *application) build() {
 	})
 	a.newTabBtn.Importance = widget.LowImportance
 
-	fullScreenBtn := widget.NewButtonWithIcon("全屏", theme.ViewFullScreenIcon(), nil)
-	fullScreenBtn.OnTapped = func() { a.toggleTerminalOnly(fullScreenBtn) }
+	a.fullScreenBtn = widget.NewButtonWithIcon("全屏", theme.ViewFullScreenIcon(), nil)
+	a.fullScreenBtn.OnTapped = func() { a.toggleTerminalOnly(a.fullScreenBtn) }
 
 	a.tabBarBox = container.NewHBox()
 	tabScroll := container.NewHScroll(a.tabBarBox)
-	terminalHeader := container.NewBorder(nil, nil, tabScroll, fullScreenBtn, nil)
+	terminalHeader := container.NewBorder(nil, nil, nil, container.NewCenter(a.fullScreenBtn), tabScroll)
 
 	a.terminalContainer = container.NewStack()
 	terminalPanel := container.NewBorder(terminalHeader, container.NewPadded(quickCommandsBar), nil, nil, a.terminalContainer)
@@ -653,6 +702,16 @@ func (a *application) createTab(title string, kind string, session config.Sessio
 	tab.terminal = newInteractiveTerminal(func(data []byte) {
 		a.sendTerminalInput(data)
 	})
+	tab.terminal.onResize = func(size fyne.Size) {
+		a.scheduleTerminalResize(tab, size)
+	}
+	tab.terminal.onEscape = func() bool {
+		if !a.terminalOnly {
+			return false
+		}
+		a.toggleTerminalOnly(a.fullScreenBtn)
+		return true
+	}
 	tab.terminal.TabWidth = 8
 	styleTerminalGrid(tab.terminal, "", nil)
 
@@ -661,6 +720,60 @@ func (a *application) createTab(title string, kind string, session config.Sessio
 	cursorLayer := container.NewWithoutLayout(tab.terminalCursor)
 	tab.terminalViewport = container.NewStack(bg, container.NewPadded(tab.terminal), cursorLayer)
 	return tab
+}
+
+func terminalDimensions(size fyne.Size) (rows, columns int) {
+	cell := fyne.MeasureText("M", theme.Size(theme.SizeNameText), fyne.TextStyle{Monospace: true})
+	if cell.Width <= 0 || cell.Height <= 0 {
+		return 30, 100
+	}
+	columns = int(size.Width / cell.Width)
+	rows = int(size.Height / cell.Height)
+	if columns < 10 {
+		columns = 10
+	}
+	if rows < 2 {
+		rows = 2
+	}
+	return rows, columns
+}
+
+// scheduleTerminalResize coalesces the rapid layout events emitted while a
+// window is being dragged, then forwards the final character grid size to the
+// local PTY or remote SSH session. Full-screen programs receive SIGWINCH (or
+// SSH window-change) and redraw using all available rows and columns.
+func (a *application) scheduleTerminalResize(tab *terminalTab, size fyne.Size) {
+	if tab == nil {
+		return
+	}
+	rows, columns := terminalDimensions(size)
+	tab.resizeMu.Lock()
+	tab.desiredRows, tab.desiredColumns = rows, columns
+	if tab.appliedRows == rows && tab.appliedColumns == columns {
+		tab.resizeMu.Unlock()
+		return
+	}
+	if tab.resizeTimer != nil {
+		tab.resizeTimer.Stop()
+	}
+	tab.resizeTimer = time.AfterFunc(80*time.Millisecond, func() {
+		tab.resizeMu.Lock()
+		client := tab.client
+		wantedRows, wantedColumns := tab.desiredRows, tab.desiredColumns
+		if client == nil || (tab.appliedRows == wantedRows && tab.appliedColumns == wantedColumns) {
+			tab.resizeMu.Unlock()
+			return
+		}
+		tab.resizeMu.Unlock()
+
+		if err := client.Resize(wantedRows, wantedColumns); err != nil {
+			return
+		}
+		tab.resizeMu.Lock()
+		tab.appliedRows, tab.appliedColumns = wantedRows, wantedColumns
+		tab.resizeMu.Unlock()
+	})
+	tab.resizeMu.Unlock()
 }
 
 func (a *application) selectTab(tabID string) {
@@ -710,16 +823,36 @@ func (a *application) closeTab(tabID string) {
 		return
 	}
 	target := a.tabs[idx]
+	target.resizeMu.Lock()
+	if target.resizeTimer != nil {
+		target.resizeTimer.Stop()
+	}
+	target.resizeMu.Unlock()
 	if target.client != nil {
 		_ = target.client.Close()
+		target.client = nil
+	}
+	if a.client != nil && a.activeTabID == tabID {
+		a.client = nil
 	}
 
-	a.tabs = append(a.tabs[:idx], a.tabs[idx+1:]...)
-	if len(a.tabs) == 0 {
-		a.newLocalTab()
+	if len(a.tabs) == 1 {
+		target.title = "未连接"
+		target.kind = ""
+		target.statusDotColor = statusIdleColor
+		target.terminal.SetText("")
+		a.updateTabTerminalCursor(target, "")
+		a.sessionKind = ""
+		a.setConnectionTitle("未连接")
+		if a.statusDot != nil {
+			a.statusDot.FillColor = statusIdleColor
+			a.statusDot.Refresh()
+		}
+		a.renderTabBar()
 		return
 	}
 
+	a.tabs = append(a.tabs[:idx], a.tabs[idx+1:]...)
 	if a.activeTabID == tabID {
 		newIdx := idx
 		if newIdx >= len(a.tabs) {
@@ -783,8 +916,9 @@ func (a *application) startLocalClientForTab(tab *terminalTab) {
 	if tab == nil || tab.client != nil {
 		return
 	}
+	rows, columns := terminalDimensions(tab.terminal.Size())
 	go func() {
-		client, err := localterminal.Start(tabOutputWriter{app: a, tab: tab}, 30, 100)
+		client, err := localterminal.Start(tabOutputWriter{app: a, tab: tab}, rows, columns)
 		fyne.Do(func() {
 			if err != nil {
 				tab.statusDotColor = statusErrorColor
@@ -794,6 +928,10 @@ func (a *application) startLocalClientForTab(tab *terminalTab) {
 				return
 			}
 			tab.client = client
+			tab.resizeMu.Lock()
+			tab.appliedRows, tab.appliedColumns = rows, columns
+			tab.resizeMu.Unlock()
+			a.scheduleTerminalResize(tab, tab.terminal.Size())
 			tab.statusDotColor = statusConnectedColor
 			if a.activeTab() == tab {
 				a.client = client
@@ -835,9 +973,10 @@ func (a *application) connectSession(s config.Session, hostApproved bool) {
 	if hostApproved && a.selected >= 0 && a.selected < len(a.sessions) {
 		s.HostKeyFingerprint = a.sessions[a.selected].HostKeyFingerprint
 	}
+	rows, columns := terminalDimensions(tab.terminal.Size())
 	options := sshclient.Options{
 		Host: s.Host, Port: s.Port, Username: s.Username,
-		HostKeyFingerprint: s.HostKeyFingerprint, Rows: 30, Columns: 100,
+		HostKeyFingerprint: s.HostKeyFingerprint, Rows: rows, Columns: columns,
 		Timeout: 12 * time.Second,
 	}
 	if s.AuthMethod == "key" {
@@ -864,6 +1003,10 @@ func (a *application) connectSession(s config.Session, hostApproved bool) {
 				return
 			}
 			tab.client = client
+			tab.resizeMu.Lock()
+			tab.appliedRows, tab.appliedColumns = rows, columns
+			tab.resizeMu.Unlock()
+			a.scheduleTerminalResize(tab, tab.terminal.Size())
 			tab.statusDotColor = statusConnectedColor
 			if a.activeTab() == tab {
 				a.client = client
@@ -936,15 +1079,24 @@ func (a *application) sendCommand(command string) {
 		return
 	}
 	tab := a.activeTab()
-	if tab == nil || tab.client == nil {
+	var client terminalSession
+	if tab != nil && tab.client != nil {
+		client = tab.client
+	} else if a.client != nil {
+		client = a.client
+		if tab != nil && tab.client == nil {
+			tab.client = a.client
+		}
+	}
+	if client == nil {
 		a.setStatus("未连接终端，无法执行命令")
 		return
 	}
-	if err := tab.client.Write([]byte(command + "\n")); err != nil {
+	if err := client.Write([]byte(command + "\n")); err != nil {
 		a.showError(err)
 		return
 	}
-	if a.window != nil && tab.terminal != nil {
+	if a.window != nil && tab != nil && tab.terminal != nil {
 		a.window.Canvas().Focus(tab.terminal)
 	}
 }
@@ -1029,24 +1181,28 @@ func themeIcon(resource fyne.Resource) fyne.CanvasObject {
 }
 
 func (a *application) clearTerminal() {
-	a.outputQueueMu.Lock()
-	a.outputQueue = nil
-	a.outputQueueMu.Unlock()
-	a.outputMu.Lock()
-	a.output.Reset()
-	a.outputMu.Unlock()
-	a.terminal.SetText("")
-	a.updateTerminalCursor("")
+	tab := a.activeTab()
+	if tab == nil {
+		return
+	}
+	tab.outputQueueMu.Lock()
+	tab.outputQueue = nil
+	tab.outputQueueMu.Unlock()
+	tab.outputMu.Lock()
+	tab.output.Reset()
+	tab.outputMu.Unlock()
+	tab.terminal.SetText("")
+	a.updateTabTerminalCursor(tab, "")
 }
 
-func (a *application) styleTerminal(text string, styles []sshclient.TerminalStyle) {
+func styleTerminalGrid(term *interactiveTerminal, text string, styles []sshclient.TerminalStyle) {
 	defaultStyle := &widget.CustomTextGridStyle{
 		TextStyle: fyne.TextStyle{Monospace: true},
 		FGColor:   terminalForegroundColor,
 		BGColor:   color.Transparent,
 	}
-	for row := range a.terminal.Rows {
-		a.terminal.Rows[row].Style = defaultStyle
+	for row := range term.Rows {
+		term.Rows[row].Style = defaultStyle
 	}
 	styleCache := make(map[sshclient.TerminalStyle]*widget.CustomTextGridStyle)
 	row, column := 0, 0
@@ -1056,7 +1212,7 @@ func (a *application) styleTerminal(text string, styles []sshclient.TerminalStyl
 			column = 0
 			continue
 		}
-		if index < len(styles) && styles[index] != (sshclient.TerminalStyle{}) && row < len(a.terminal.Rows) && column < len(a.terminal.Rows[row].Cells) {
+		if index < len(styles) && styles[index] != (sshclient.TerminalStyle{}) && row < len(term.Rows) && column < len(term.Rows[row].Cells) {
 			terminalStyle := styles[index]
 			gridStyle := styleCache[terminalStyle]
 			if gridStyle == nil {
@@ -1068,44 +1224,47 @@ func (a *application) styleTerminal(text string, styles []sshclient.TerminalStyl
 				}
 				styleCache[terminalStyle] = gridStyle
 			}
-			a.terminal.Rows[row].Cells[column].Style = gridStyle
+			term.Rows[row].Cells[column].Style = gridStyle
 		}
 		column++
 	}
-	a.terminal.Refresh()
+	term.Refresh()
 }
 
-func (a *application) appendOutput(text string) {
-	if text == "" {
+func (a *application) appendTabOutput(tab *terminalTab, text string) {
+	if tab == nil || text == "" {
 		return
 	}
-	a.outputMu.Lock()
-	value := a.output.Feed([]byte(text))
-	styles := a.output.StylesCopy()
-	cursorRow, cursorColumn := a.output.CursorPosition()
-	a.outputMu.Unlock()
-	a.terminal.SetText(value)
-	a.styleTerminal(value, styles)
-	safeScrollToBottom(a.terminal)
-	a.updateTerminalCursorAt(cursorRow, cursorColumn)
+	tab.outputMu.Lock()
+	value := tab.output.Feed([]byte(text))
+	styles := tab.output.StylesCopy()
+	cursorRow, cursorColumn := tab.output.CursorPosition()
+	fullScreen := tab.output.IsAlternateScreen()
+	tab.outputMu.Unlock()
+	tab.terminal.SetText(value)
+	styleTerminalGrid(tab.terminal, value, styles)
+	if !fullScreen {
+		safeScrollToBottom(tab.terminal)
+	}
+	a.updateTabTerminalCursorAt(tab, cursorRow, cursorColumn)
 }
 
-func (a *application) updateTerminalCursor(value string) {
+func (a *application) updateTabTerminalCursor(tab *terminalTab, value string) {
 	lines := strings.Split(value, "\n")
 	row := len(lines) - 1
 	column := len([]rune(lines[row]))
-	a.updateTerminalCursorAt(row, column)
+	a.updateTabTerminalCursorAt(tab, row, column)
 }
 
-func (a *application) updateTerminalCursorAt(row, column int) {
-	if a.terminalCursor == nil || a.terminalViewport == nil {
+func (a *application) updateTabTerminalCursorAt(tab *terminalTab, row, column int) {
+	if tab == nil || tab.terminalCursor == nil || tab.terminalViewport == nil {
 		return
 	}
 	textSize := fyne.MeasureText("M", theme.Size(theme.SizeNameText), fyne.TextStyle{Monospace: true})
 	padding := theme.Size(theme.SizeNamePadding)
-	availableHeight := a.terminalViewport.Size().Height - padding*2
+	availableHeight := tab.terminalViewport.Size().Height - padding*2
 	visibleRows := int(availableHeight / textSize.Height)
-	position, cellSize, ok := terminalCellPosition(a.terminal, row, column)
+	position, cellSize, ok := terminalCellPosition(tab.terminal, row, column)
 	if !ok {
 		if visibleRows > 0 && row >= visibleRows {
 			row = visibleRows - 1
@@ -1117,16 +1276,50 @@ func (a *application) updateTerminalCursorAt(row, column int) {
 	if x < padding {
 		x = padding
 	}
-	a.terminalCursor.Resize(fyne.NewSize(cellSize.Width*0.35, cellSize.Height))
-	a.terminalCursor.Move(fyne.NewPos(x, padding+position.Y))
-	if a.client != nil {
-		a.setTerminalCursorVisible(true)
+	tab.terminalCursor.Resize(fyne.NewSize(cellSize.Width*0.35, cellSize.Height))
+	tab.terminalCursor.Move(fyne.NewPos(x, padding+position.Y))
+	if tab.client != nil {
+		a.setTabTerminalCursorVisible(tab, true)
 		select {
 		case a.cursorBlinkPulse <- struct{}{}:
 		default:
 		}
 	}
-	a.terminalCursor.Refresh()
+	tab.terminalCursor.Refresh()
+}
+
+func (a *application) setTabTerminalCursorVisible(tab *terminalTab, visible bool) {
+	if tab == nil || tab.terminalCursor == nil {
+		return
+	}
+	tab.terminalCursor.FillColor = terminalCursorHidden
+	if visible {
+		tab.terminalCursor.FillColor = terminalCursorColor
+	}
+	tab.terminalCursor.Refresh()
+}
+
+func (a *application) appendOutput(text string) {
+	a.appendTabOutput(a.activeTab(), text)
+}
+
+func (a *application) updateTerminalCursor(value string) {
+	a.updateTabTerminalCursor(a.activeTab(), value)
+}
+
+func (a *application) updateTerminalCursorAt(row, column int) {
+	a.updateTabTerminalCursorAt(a.activeTab(), row, column)
+}
+
+func (a *application) setTerminalCursorVisible(visible bool) {
+	a.setTabTerminalCursorVisible(a.activeTab(), visible)
+}
+
+func (a *application) styleTerminal(text string, styles []sshclient.TerminalStyle) {
+	tab := a.activeTab()
+	if tab != nil && tab.terminal != nil {
+		styleTerminalGrid(tab.terminal, text, styles)
+	}
 }
 
 func terminalCellPosition(terminal *interactiveTerminal, row, column int) (position fyne.Position, cell fyne.Size, ok bool) {
@@ -1142,17 +1335,6 @@ func terminalCellPosition(terminal *interactiveTerminal, row, column int) (posit
 	return position, cell, cell.Width > 0 && cell.Height > 0
 }
 
-func (a *application) setTerminalCursorVisible(visible bool) {
-	if a.terminalCursor == nil {
-		return
-	}
-	a.terminalCursor.FillColor = terminalCursorHidden
-	if visible {
-		a.terminalCursor.FillColor = terminalCursorColor
-	}
-	a.terminalCursor.Refresh()
-}
-
 func (a *application) startCursorBlink() {
 	go func() {
 		ticker := time.NewTicker(550 * time.Millisecond)
@@ -1166,17 +1348,18 @@ func (a *application) startCursorBlink() {
 				visible = true
 				ticker.Reset(550 * time.Millisecond)
 				fyne.Do(func() {
-					if a.terminalCursor != nil && a.client != nil {
-						a.setTerminalCursorVisible(true)
+					tab := a.activeTab()
+					if tab != nil && tab.terminalCursor != nil && tab.client != nil {
+						a.setTabTerminalCursorVisible(tab, true)
 					}
 				})
 			case <-ticker.C:
 				visible = !visible
 				fyne.Do(func() {
-					if a.terminalCursor == nil {
-						return
+					tab := a.activeTab()
+					if tab != nil && tab.terminalCursor != nil {
+						a.setTabTerminalCursorVisible(tab, tab.client != nil && visible)
 					}
-					a.setTerminalCursorVisible(a.client != nil && visible)
 				})
 			}
 		}
@@ -1201,30 +1384,45 @@ func (w outputWriter) Write(data []byte) (int, error) {
 	return len(data), nil
 }
 
+func (a *application) queueTabOutput(tab *terminalTab, data []byte) {
+	if tab == nil || len(data) == 0 {
+		return
+	}
+	tab.outputQueueMu.Lock()
+	tab.outputQueue = append(tab.outputQueue, data...)
+	if tab.outputFlushScheduled {
+		tab.outputQueueMu.Unlock()
+		return
+	}
+	tab.outputFlushScheduled = true
+	tab.outputQueueMu.Unlock()
+	time.AfterFunc(16*time.Millisecond, func() {
+		fyne.Do(func() {
+			a.flushTabOutputQueue(tab)
+		})
+	})
+}
+
+func (a *application) flushTabOutputQueue(tab *terminalTab) {
+	if tab == nil {
+		return
+	}
+	tab.outputQueueMu.Lock()
+	data := append([]byte(nil), tab.outputQueue...)
+	tab.outputQueue = tab.outputQueue[:0]
+	tab.outputFlushScheduled = false
+	tab.outputQueueMu.Unlock()
+	if len(data) > 0 {
+		a.appendTabOutput(tab, string(data))
+	}
+}
+
 func (a *application) queueOutput(data []byte) {
-	if len(data) == 0 {
-		return
-	}
-	a.outputQueueMu.Lock()
-	a.outputQueue = append(a.outputQueue, data...)
-	if a.outputFlushScheduled {
-		a.outputQueueMu.Unlock()
-		return
-	}
-	a.outputFlushScheduled = true
-	a.outputQueueMu.Unlock()
-	time.AfterFunc(16*time.Millisecond, func() { fyne.Do(a.flushOutputQueue) })
+	a.queueTabOutput(a.activeTab(), data)
 }
 
 func (a *application) flushOutputQueue() {
-	a.outputQueueMu.Lock()
-	data := append([]byte(nil), a.outputQueue...)
-	a.outputQueue = a.outputQueue[:0]
-	a.outputFlushScheduled = false
-	a.outputQueueMu.Unlock()
-	if len(data) > 0 {
-		a.appendOutput(string(data))
-	}
+	a.flushTabOutputQueue(a.activeTab())
 }
 
 func netLabel(s config.Session) string {

@@ -24,6 +24,25 @@ func TestInteractiveTerminalSendsKeys(t *testing.T) {
 	}
 }
 
+func TestInteractiveTerminalEscapeCanBeConsumedByFullscreen(t *testing.T) {
+	var received []byte
+	exited := false
+	terminal := &interactiveTerminal{
+		onInput: func(data []byte) { received = append(received, data...) },
+		onEscape: func() bool {
+			exited = true
+			return true
+		},
+	}
+	terminal.TypedKey(&fyne.KeyEvent{Name: fyne.KeyEscape})
+	if !exited {
+		t.Fatal("escape did not trigger fullscreen exit")
+	}
+	if len(received) != 0 {
+		t.Fatalf("consumed escape was sent to terminal: %q", received)
+	}
+}
+
 func TestModifiedKeySequences(t *testing.T) {
 	tests := []struct {
 		name string
@@ -35,6 +54,8 @@ func TestModifiedKeySequences(t *testing.T) {
 		{"ctrl-left", fyne.KeyLeft, fyne.KeyModifierControl, "\x1b[1;5D"},
 		{"alt-right", fyne.KeyRight, fyne.KeyModifierAlt, "\x1b[1;3C"},
 		{"shift-tab", fyne.KeyTab, fyne.KeyModifierShift, "\x1b[Z"},
+		{"top-sort-cpu", fyne.KeyP, fyne.KeyModifierShift, "P"},
+		{"top-sort-memory", fyne.KeyM, fyne.KeyModifierShift, "M"},
 		{"alt-x", fyne.KeyX, fyne.KeyModifierAlt, "\x1bx"},
 	}
 	for _, test := range tests {

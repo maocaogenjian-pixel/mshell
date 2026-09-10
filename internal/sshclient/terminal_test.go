@@ -111,3 +111,31 @@ func TestTerminalBufferEraseToEndOfDisplay(t *testing.T) {
 		t.Fatalf("got %q, want %q", got, want)
 	}
 }
+
+func TestTerminalBufferSupportsTopCursorAddressing(t *testing.T) {
+	var buffer TerminalBuffer
+	buffer.Feed([]byte("\x1b[?1049h\x1b(B\x1b=\x1b[H\x1b[2JProcesses: 100 total\x1b[1;30H12:00:00"))
+	buffer.Feed([]byte("\r\x1b[2dLoad Avg: 1.00\r\x1b[4dPID  COMMAND\x1b[5;1H42   top"))
+
+	want := "Processes: 100 total         12:00:00\nLoad Avg: 1.00\n\nPID  COMMAND\n42   top"
+	if got := buffer.Text(); got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	if !buffer.IsAlternateScreen() {
+		t.Fatal("top should be using the alternate screen")
+	}
+}
+
+func TestTerminalBufferRestoresPromptAfterTopExits(t *testing.T) {
+	var buffer TerminalBuffer
+	buffer.Feed([]byte("[admin@host ~]% top"))
+	buffer.Feed([]byte("\x1b[?1049h\x1b[H\x1b[2JProcesses: 100 total"))
+	got := buffer.Feed([]byte("\x1b[?1049l\r\n[admin@host ~]% "))
+	want := "[admin@host ~]% top\n[admin@host ~]% "
+	if got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	if buffer.IsAlternateScreen() {
+		t.Fatal("alternate screen should be closed")
+	}
+}
