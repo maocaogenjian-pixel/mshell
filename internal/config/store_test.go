@@ -9,7 +9,7 @@ import (
 func TestStoreRoundTrip(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "nested", "sessions.json")
 	store := NewStore(path)
-	want := []Session{{ID: "1", Name: "server", Host: "example.com", Port: 22, Username: "root", AuthMethod: "password"}}
+	want := []Session{{ID: "1", Name: "server", Folder: "production", Host: "example.com", Port: 22, Username: "root", AuthMethod: "password", Password: "saved-secret"}}
 	if err := store.Save(want); err != nil {
 		t.Fatal(err)
 	}

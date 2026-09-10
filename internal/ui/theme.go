@@ -4,6 +4,8 @@ import (
 	"image/color"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
+	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/theme"
 )
 
@@ -42,6 +44,17 @@ func terminalANSIColor(index uint8) color.Color {
 		return terminalANSIColors[index]
 	}
 	return terminalForegroundColor
+}
+
+// Fyne's Select uses an input background but does not draw the input-border
+// theme color. Overlaying a non-interactive stroke keeps it visually aligned
+// with Entry and PasswordEntry fields.
+func borderedInput(input fyne.CanvasObject) fyne.CanvasObject {
+	border := canvas.NewRectangle(color.Transparent)
+	border.StrokeColor = color.NRGBA{R: 148, G: 163, B: 184, A: 255}
+	border.StrokeWidth = 1
+	border.CornerRadius = 5
+	return container.NewStack(input, border)
 }
 
 type appTheme struct {

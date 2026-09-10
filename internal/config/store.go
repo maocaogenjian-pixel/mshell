@@ -16,10 +16,12 @@ const configFileName = "sessions.json"
 type Session struct {
 	ID                 string `json:"id"`
 	Name               string `json:"name"`
+	Folder             string `json:"folder,omitempty"`
 	Host               string `json:"host"`
 	Port               int    `json:"port"`
 	Username           string `json:"username"`
 	AuthMethod         string `json:"auth_method"`
+	Password           string `json:"password,omitempty"`
 	PrivateKeyPath     string `json:"private_key_path,omitempty"`
 	HostKeyFingerprint string `json:"host_key_fingerprint,omitempty"`
 }
@@ -96,6 +98,7 @@ func (s *Store) Save(sessions []Session) error {
 
 func Normalize(session Session) Session {
 	session.Name = strings.TrimSpace(session.Name)
+	session.Folder = strings.TrimSpace(session.Folder)
 	session.Host = strings.TrimSpace(session.Host)
 	session.Username = strings.TrimSpace(session.Username)
 	session.PrivateKeyPath = strings.TrimSpace(session.PrivateKeyPath)

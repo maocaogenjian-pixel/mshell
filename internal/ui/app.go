@@ -7,6 +7,7 @@ import (
 	"image/color"
 	"io"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,14 +32,18 @@ type application struct {
 	window fyne.Window
 	store  *config.Store
 
-	sessions    []config.Session
-	selected    int
-	client      terminalSession
-	sessionKind string
-	connecting  bool
+	sessions         []config.Session
+	folders          []string
+	sessionRows      []sessionRow
+	collapsedFolders map[string]bool
+	selected         int
+	client           terminalSession
+	sessionKind      string
+	connecting       bool
 
 	list             *widget.List
 	name             *widget.Entry
+	folder           *widget.Entry
 	host             *widget.Entry
 	port             *widget.Entry
 	username         *widget.Entry
@@ -61,10 +66,12 @@ type application struct {
 	newTabBtn        *widget.Button
 	connectBtn       *widget.Button
 	disconnectBtn    *widget.Button
-	lastSelectTime   time.Time
 	settingsForm     fyne.CanvasObject
 	settingsDialog   *dialog.CustomDialog
-	mainSplit        *container.Split
+	sessionManager   fyne.CanvasObject
+	managerDialog    *widget.PopUp
+	managerBtn       *widget.Button
+	managerCloseBtn  *widget.Button
 	terminalCard     *widget.Card
 	fullScreenBtn    *widget.Button
 	terminalOnly     bool
@@ -132,6 +139,182 @@ type tabCloseBtn struct {
 	onTapped func()
 }
 
+type sessionRow struct {
+	folder       bool
+	folderName   string
+	sessionIndex int
+	label        string
+}
+
+type sessionListRow struct {
+	widget.BaseWidget
+	icon          *widget.Icon
+	label         *widget.Label
+	connectButton *widget.Button
+	editButton    *widget.Button
+	deleteButton  *widget.Button
+	id            widget.ListItemID
+	folder        bool
+	onSelect      func(widget.ListItemID)
+	onConnect     func(widget.ListItemID)
+	onEdit        func(widget.ListItemID)
+	onDelete      func(widget.ListItemID)
+}
+
+func newSessionListRow(onSelect, onConnect, onEdit, onDelete func(widget.ListItemID)) *sessionListRow {
+	row := &sessionListRow{
+		icon:      widget.NewIcon(theme.ComputerIcon()),
+		label:     widget.NewLabelWithStyle("会话名称", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+		onSelect:  onSelect,
+		onConnect: onConnect,
+		onEdit:    onEdit,
+		onDelete:  onDelete,
+	}
+	row.connectButton = widget.NewButtonWithIcon("", theme.LoginIcon(), func() {
+		if row.onConnect != nil {
+			row.onConnect(row.id)
+		}
+	})
+	row.connectButton.Importance = widget.LowImportance
+	row.editButton = widget.NewButtonWithIcon("", theme.DocumentCreateIcon(), func() {
+		if row.onEdit != nil {
+			row.onEdit(row.id)
+		}
+	})
+	row.editButton.Importance = widget.LowImportance
+	row.deleteButton = widget.NewButtonWithIcon("", theme.DeleteIcon(), func() {
+		if row.onDelete != nil {
+			row.onDelete(row.id)
+		}
+	})
+	row.deleteButton.Importance = widget.LowImportance
+	row.ExtendBaseWidget(row)
+	return row
+}
+
+func (r *sessionListRow) CreateRenderer() fyne.WidgetRenderer {
+	return &sessionListRowRenderer{row: r, icon: r.icon, label: r.label, connectButton: r.connectButton, editButton: r.editButton, deleteButton: r.deleteButton}
+}
+
+type sessionListRowRenderer struct {
+	row           *sessionListRow
+	icon          *widget.Icon
+	label         *widget.Label
+	connectButton *widget.Button
+	editButton    *widget.Button
+	deleteButton  *widget.Button
+}
+
+// terminalPanelLayout is a border layout without the standard inter-object
+// padding. The tab header must touch the terminal viewport exactly; each tab
+// paints its own active/inactive bottom treatment.
+type terminalPanelLayout struct {
+	top    fyne.CanvasObject
+	bottom fyne.CanvasObject
+}
+
+func (l *terminalPanelLayout) Layout(objects []fyne.CanvasObject, size fyne.Size) {
+	topHeight := l.top.MinSize().Height
+	bottomHeight := l.bottom.MinSize().Height
+	l.top.Move(fyne.NewPos(0, 0))
+	l.top.Resize(fyne.NewSize(size.Width, topHeight))
+	l.bottom.Move(fyne.NewPos(0, size.Height-bottomHeight))
+	l.bottom.Resize(fyne.NewSize(size.Width, bottomHeight))
+	middleHeight := size.Height - topHeight - bottomHeight
+	if middleHeight < 0 {
+		middleHeight = 0
+	}
+	for _, object := range objects {
+		if object == l.top || object == l.bottom {
+			continue
+		}
+		object.Move(fyne.NewPos(0, topHeight))
+		object.Resize(fyne.NewSize(size.Width, middleHeight))
+	}
+}
+
+func (l *terminalPanelLayout) MinSize(objects []fyne.CanvasObject) fyne.Size {
+	topSize := l.top.MinSize()
+	bottomSize := l.bottom.MinSize()
+	middleSize := fyne.NewSize(0, 0)
+	for _, object := range objects {
+		if object != l.top && object != l.bottom {
+			middleSize = middleSize.Max(object.MinSize())
+		}
+	}
+	width := fyne.Max(topSize.Width, fyne.Max(bottomSize.Width, middleSize.Width))
+	return fyne.NewSize(width, topSize.Height+middleSize.Height+bottomSize.Height)
+}
+
+func (r *sessionListRowRenderer) Destroy() {}
+
+func (r *sessionListRowRenderer) Layout(size fyne.Size) {
+	const iconSize float32 = 20
+	const leftPadding float32 = 8
+	const gap float32 = 10
+	const actionSize float32 = 30
+	const actionGap float32 = 4
+	r.icon.Resize(fyne.NewSquareSize(iconSize))
+	r.icon.Move(fyne.NewPos(leftPadding, (size.Height-iconSize)/2))
+	actionsWidth := float32(0)
+	x := size.Width - 4
+	buttons := []*widget.Button{r.deleteButton, r.editButton, r.connectButton}
+	visibleButtons := 0
+	for _, button := range buttons {
+		if !button.Visible() {
+			continue
+		}
+		x -= actionSize
+		button.Resize(fyne.NewSquareSize(actionSize))
+		button.Move(fyne.NewPos(x, (size.Height-actionSize)/2))
+		x -= actionGap
+		visibleButtons++
+	}
+	if visibleButtons > 0 {
+		actionsWidth = actionSize*float32(visibleButtons) + actionGap*float32(visibleButtons-1)
+	}
+	labelSize := r.label.MinSize()
+	labelWidth := size.Width - leftPadding - iconSize - gap - actionsWidth - 8
+	if labelWidth < 1 {
+		labelWidth = 1
+	}
+	r.label.Resize(fyne.NewSize(labelWidth, labelSize.Height))
+	r.label.Move(fyne.NewPos(leftPadding+iconSize+gap, (size.Height-labelSize.Height)/2))
+}
+
+func (r *sessionListRowRenderer) MinSize() fyne.Size {
+	labelSize := r.label.MinSize()
+	height := labelSize.Height
+	if height < 20 {
+		height = 20
+	}
+	return fyne.NewSize(144+labelSize.Width, height+8)
+}
+
+func (r *sessionListRowRenderer) Objects() []fyne.CanvasObject {
+	return []fyne.CanvasObject{r.icon, r.label, r.connectButton, r.editButton, r.deleteButton}
+}
+
+func (r *sessionListRowRenderer) Refresh() {
+	r.icon.Refresh()
+	r.label.Refresh()
+	r.connectButton.Refresh()
+	r.editButton.Refresh()
+	r.deleteButton.Refresh()
+}
+
+func (r *sessionListRow) Tapped(_ *fyne.PointEvent) {
+	if r.onSelect != nil {
+		r.onSelect(r.id)
+	}
+}
+
+func (r *sessionListRow) DoubleTapped(_ *fyne.PointEvent) {
+	if r.onConnect != nil {
+		r.onConnect(r.id)
+	}
+}
+
 func newTabCloseBtn(onTapped func()) *tabCloseBtn {
 	b := &tabCloseBtn{onTapped: onTapped}
 	b.ExtendBaseWidget(b)
@@ -174,12 +357,13 @@ func (r *tabCloseBtnRenderer) Refresh() {
 
 type tabItemWidget struct {
 	widget.BaseWidget
-	title    string
-	active   bool
-	dotColor color.Color
-	textSize fyne.Size
-	onSelect func()
-	onClose  func()
+	title       string
+	active      bool
+	dotColor    color.Color
+	textSize    fyne.Size
+	onSelect    func()
+	onClose     func()
+	onSecondary func(*fyne.PointEvent)
 }
 
 func newTabItemWidget(title string, active bool, dotColor color.Color, onSelect func(), onClose func()) *tabItemWidget {
@@ -202,6 +386,12 @@ func (t *tabItemWidget) Tapped(_ *fyne.PointEvent) {
 	}
 }
 
+func (t *tabItemWidget) TappedSecondary(event *fyne.PointEvent) {
+	if t.onSecondary != nil {
+		t.onSecondary(event)
+	}
+}
+
 func (t *tabItemWidget) CreateRenderer() fyne.WidgetRenderer {
 	bg := canvas.NewRectangle(color.NRGBA{R: 26, G: 29, B: 36, A: 255})
 	bg.CornerRadius = 6
@@ -210,8 +400,8 @@ func (t *tabItemWidget) CreateRenderer() fyne.WidgetRenderer {
 
 	textColor := color.NRGBA{R: 148, G: 163, B: 184, A: 255}
 	if t.active {
-		bg.FillColor = color.NRGBA{R: 44, G: 50, B: 62, A: 255}
-		bg.StrokeColor = color.NRGBA{R: 80, G: 92, B: 112, A: 255}
+		bg.FillColor = terminalBackgroundColor
+		bg.StrokeColor = terminalBackgroundColor
 		textColor = color.NRGBA{R: 248, G: 250, B: 252, A: 255}
 	}
 
@@ -224,66 +414,87 @@ func (t *tabItemWidget) CreateRenderer() fyne.WidgetRenderer {
 
 	closeBtn := newTabCloseBtn(t.onClose)
 	closeBox := container.NewGridWrap(fyne.NewSize(16, 16), closeBtn)
+	bottomBridge := canvas.NewRectangle(color.Transparent)
+	if t.active {
+		bottomBridge.FillColor = terminalBackgroundColor
+	}
 
 	return &tabItemRenderer{
-		tab:      t,
-		bg:       bg,
-		dotBox:   dotBox,
-		title:    title,
-		closeBox: closeBox,
+		tab:          t,
+		bg:           bg,
+		bottomBridge: bottomBridge,
+		dotBox:       dotBox,
+		title:        title,
+		closeBox:     closeBox,
 	}
 }
 
 type tabItemRenderer struct {
-	tab      *tabItemWidget
-	bg       *canvas.Rectangle
-	dotBox   *fyne.Container
-	title    *canvas.Text
-	closeBox *fyne.Container
+	tab          *tabItemWidget
+	bg           *canvas.Rectangle
+	bottomBridge *canvas.Rectangle
+	dotBox       *fyne.Container
+	title        *canvas.Text
+	closeBox     *fyne.Container
 }
 
 func (r *tabItemRenderer) Destroy() {}
 
 func (r *tabItemRenderer) Layout(s fyne.Size) {
-	r.bg.Resize(s)
+	joinHeight := theme.Size(theme.SizeNamePadding)
+	tabHeight := s.Height - joinHeight
+	if tabHeight < 1 {
+		tabHeight = s.Height
+	}
+	backgroundSize := fyne.NewSize(s.Width, tabHeight)
+	if r.tab.active {
+		backgroundSize.Height = s.Height
+	}
+	r.bg.Resize(backgroundSize)
 	r.bg.Move(fyne.NewPos(0, 0))
+	bridgeHeight := theme.Size(theme.SizeNamePadding) * 2
+	r.bottomBridge.Resize(fyne.NewSize(s.Width, bridgeHeight))
+	r.bottomBridge.Move(fyne.NewPos(0, s.Height-bridgeHeight))
 
 	dotSize := fyne.NewSize(8, 8)
 	r.dotBox.Resize(dotSize)
-	r.dotBox.Move(fyne.NewPos(10, (s.Height-dotSize.Height)/2))
+	r.dotBox.Move(fyne.NewPos(10, (tabHeight-dotSize.Height)/2))
 
 	textSize := r.tab.textSize
 	r.title.Resize(textSize)
-	r.title.Move(fyne.NewPos(24, (s.Height-textSize.Height)/2))
+	r.title.Move(fyne.NewPos(24, (tabHeight-textSize.Height)/2))
 
 	closeSize := fyne.NewSize(16, 16)
 	r.closeBox.Resize(closeSize)
-	r.closeBox.Move(fyne.NewPos(s.Width-closeSize.Width-6, (s.Height-closeSize.Height)/2))
+	r.closeBox.Move(fyne.NewPos(s.Width-closeSize.Width-6, (tabHeight-closeSize.Height)/2))
 }
 
 func (r *tabItemRenderer) MinSize() fyne.Size {
 	w := 10 + 8 + 6 + r.tab.textSize.Width + 8 + 16 + 8
-	return fyne.NewSize(w, 28)
+	return fyne.NewSize(w, 28+theme.Size(theme.SizeNamePadding))
 }
 
 func (r *tabItemRenderer) Objects() []fyne.CanvasObject {
-	return []fyne.CanvasObject{r.bg, r.dotBox, r.title, r.closeBox}
+	return []fyne.CanvasObject{r.bg, r.bottomBridge, r.dotBox, r.title, r.closeBox}
 }
 
 func (r *tabItemRenderer) Refresh() {
 	if r.tab.active {
-		r.bg.FillColor = color.NRGBA{R: 44, G: 50, B: 62, A: 255}
-		r.bg.StrokeColor = color.NRGBA{R: 80, G: 92, B: 112, A: 255}
+		r.bg.FillColor = terminalBackgroundColor
+		r.bg.StrokeColor = terminalBackgroundColor
+		r.bottomBridge.FillColor = terminalBackgroundColor
 		r.title.Color = color.NRGBA{R: 248, G: 250, B: 252, A: 255}
 		r.title.TextStyle = fyne.TextStyle{Bold: true}
 	} else {
 		r.bg.FillColor = color.NRGBA{R: 26, G: 29, B: 36, A: 255}
 		r.bg.StrokeColor = color.NRGBA{R: 45, G: 50, B: 62, A: 255}
+		r.bottomBridge.FillColor = color.Transparent
 		r.title.Color = color.NRGBA{R: 148, G: 163, B: 184, A: 255}
 		r.title.TextStyle = fyne.TextStyle{Bold: false}
 	}
 	r.title.Text = r.tab.title
 	r.bg.Refresh()
+	r.bottomBridge.Refresh()
 	r.title.Refresh()
 	r.dotBox.Refresh()
 	r.closeBox.Refresh()
@@ -322,8 +533,13 @@ func Run() {
 }
 
 func (a *application) build() {
+	if a.collapsedFolders == nil {
+		a.collapsedFolders = make(map[string]bool)
+	}
 	a.name = widget.NewEntry()
 	a.name.SetPlaceHolder("例如：生产服务器")
+	a.folder = widget.NewEntry()
+	a.folder.SetPlaceHolder("例如：生产环境（留空为未分组）")
 	a.host = widget.NewEntry()
 	a.host.SetPlaceHolder("IP 地址或域名")
 	a.port = widget.NewEntry()
@@ -332,7 +548,7 @@ func (a *application) build() {
 	a.auth = widget.NewSelect([]string{"密码", "私钥"}, a.updateAuthFields)
 	a.auth.SetSelected("密码")
 	a.password = widget.NewPasswordEntry()
-	a.password.SetPlaceHolder("仅保留在内存中，不会保存")
+	a.password.SetPlaceHolder("留空则继续使用已保存密码")
 	a.keyPath = widget.NewEntry()
 	a.keyPath.SetPlaceHolder("OpenSSH 私钥路径")
 	chooseKey := widget.NewButtonWithIcon("选择", theme.FolderOpenIcon(), a.choosePrivateKey)
@@ -346,8 +562,9 @@ func (a *application) build() {
 	generalFields := container.NewGridWithColumns(2,
 		settingsField("会话名称", a.name), settingsField("主机地址", a.host),
 		settingsField("端口", a.port), settingsField("用户名", a.username),
+		settingsField("文件夹", a.folder), container.NewStack(),
 	)
-	authFields := container.NewGridWithColumns(2, settingsField("认证方式", a.auth), a.passwordRow)
+	authFields := container.NewGridWithColumns(2, settingsField("认证方式", borderedInput(a.auth)), a.passwordRow)
 	form := container.NewVBox(
 		widget.NewLabelWithStyle("基本信息", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
 		widget.NewSeparator(),
@@ -361,30 +578,53 @@ func (a *application) build() {
 	a.settingsForm = container.NewPadded(form)
 
 	a.list = widget.NewList(
-		func() int { return len(a.sessions) },
+		func() int { return len(a.sessionRows) },
 		func() fyne.CanvasObject {
-			name := widget.NewLabelWithStyle("会话", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
-			detail := widget.NewLabel("user@host:22")
-			return container.NewVBox(name, detail)
+			return newSessionListRow(
+				func(id widget.ListItemID) { a.list.Select(id) },
+				a.connectSessionFromList,
+				a.editSessionFromList,
+				a.deleteSessionFromList,
+			)
 		},
 		func(id widget.ListItemID, object fyne.CanvasObject) {
-			if id >= 0 && id < len(a.sessions) {
-				item := object.(*fyne.Container)
-				s := a.sessions[id]
-				item.Objects[0].(*widget.Label).SetText(s.Name)
-				item.Objects[1].(*widget.Label).SetText(fmt.Sprintf("%s@%s:%d", s.Username, s.Host, s.Port))
+			if id >= 0 && id < len(a.sessionRows) {
+				item := object.(*sessionListRow)
+				row := a.sessionRows[id]
+				item.id = id
+				item.folder = row.folder
+				item.label.SetText(row.label)
+				if row.folder {
+					item.connectButton.Hide()
+					if row.folderName == "未分组" {
+						item.editButton.Hide()
+						item.deleteButton.Hide()
+					} else {
+						item.editButton.Show()
+						item.deleteButton.Show()
+					}
+					if a.collapsedFolders[row.folderName] {
+						item.icon.SetResource(theme.FolderIcon())
+					} else {
+						item.icon.SetResource(theme.FolderOpenIcon())
+					}
+				} else {
+					item.connectButton.Show()
+					item.editButton.Show()
+					item.deleteButton.Show()
+					item.icon.SetResource(theme.ComputerIcon())
+				}
 			}
 		},
 	)
-	a.list.OnSelected = a.selectSession
+	a.list.OnSelected = a.selectSessionRow
 	newBtn := widget.NewButtonWithIcon("新建会话", theme.ContentAddIcon(), func() {
 		a.newSession()
+		a.hideSessionManager()
 		a.showConnectionSettings()
 	})
 	newBtn.Importance = widget.HighImportance
-	editBtn := widget.NewButtonWithIcon("编辑", theme.DocumentCreateIcon(), a.showConnectionSettings)
-	deleteBtn := widget.NewButtonWithIcon("删除", theme.DeleteIcon(), a.deleteCurrent)
-	deleteBtn.Importance = widget.DangerImportance
+	newFolderBtn := widget.NewButtonWithIcon("新建文件夹", theme.FolderNewIcon(), a.createFolder)
 	sidebarHeader := container.NewBorder(nil, nil,
 		container.NewVBox(
 			widget.NewLabelWithStyle("SSH 会话", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
@@ -395,12 +635,14 @@ func (a *application) build() {
 	a.disconnectBtn = widget.NewButtonWithIcon("断开", theme.LogoutIcon(), a.disconnect)
 	a.disconnectBtn.Disable()
 	sidebarActions := container.NewVBox(
-		container.NewGridWithColumns(2, a.connectBtn, a.disconnectBtn),
-		newBtn,
-		container.NewGridWithColumns(2, editBtn, deleteBtn),
+		container.NewGridWithColumns(2, newBtn, newFolderBtn),
 	)
 	sidebarContent := container.NewBorder(sidebarHeader, sidebarActions, nil, nil, a.list)
-	left := widget.NewCard("", "", sidebarContent)
+	managerTitle := widget.NewLabelWithStyle("会话管理", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	a.managerCloseBtn = widget.NewButtonWithIcon("", theme.CancelIcon(), a.hideSessionManager)
+	a.managerCloseBtn.Importance = widget.LowImportance
+	managerHeader := container.NewBorder(nil, nil, managerTitle, a.managerCloseBtn)
+	a.sessionManager = container.NewBorder(managerHeader, nil, nil, nil, widget.NewCard("", "", sidebarContent))
 
 	a.quickCommandsBox = container.NewHBox()
 	if a.store != nil {
@@ -436,13 +678,16 @@ func (a *application) build() {
 
 	a.fullScreenBtn = widget.NewButtonWithIcon("全屏", theme.ViewFullScreenIcon(), nil)
 	a.fullScreenBtn.OnTapped = func() { a.toggleTerminalOnly(a.fullScreenBtn) }
+	a.managerBtn = widget.NewButtonWithIcon("", theme.FolderOpenIcon(), a.showSessionManager)
+	a.managerBtn.Importance = widget.LowImportance
 
 	a.tabBarBox = container.NewHBox()
 	tabScroll := container.NewHScroll(a.tabBarBox)
-	terminalHeader := container.NewBorder(nil, nil, nil, container.NewCenter(a.fullScreenBtn), tabScroll)
+	terminalHeader := container.NewBorder(nil, nil, container.NewCenter(a.managerBtn), container.NewCenter(a.fullScreenBtn), tabScroll)
 
 	a.terminalContainer = container.NewStack()
-	terminalPanel := container.NewBorder(terminalHeader, container.NewPadded(quickCommandsBar), nil, nil, a.terminalContainer)
+	quickCommandsPanel := container.NewPadded(quickCommandsBar)
+	terminalPanel := container.New(&terminalPanelLayout{top: terminalHeader, bottom: quickCommandsPanel}, terminalHeader, quickCommandsPanel, a.terminalContainer)
 	a.terminalCard = widget.NewCard("", "", terminalPanel)
 
 	if len(a.tabs) == 0 {
@@ -456,10 +701,22 @@ func (a *application) build() {
 	}
 	a.renderTabBar()
 
-	a.mainSplit = container.NewHSplit(left, a.terminalCard)
-	a.mainSplit.Offset = 0.27
-	a.window.SetContent(container.NewPadded(a.mainSplit))
+	a.window.SetContent(container.NewPadded(a.terminalCard))
 	a.updateAuthFields(a.auth.Selected)
+}
+
+func (a *application) showSessionManager() {
+	if a.managerDialog == nil {
+		a.managerDialog = widget.NewModalPopUp(a.sessionManager, a.window.Canvas())
+		a.managerDialog.Resize(fyne.NewSize(500, 650))
+	}
+	a.managerDialog.Show()
+}
+
+func (a *application) hideSessionManager() {
+	if a.managerDialog != nil {
+		a.managerDialog.Hide()
+	}
 }
 
 func (a *application) load() error {
@@ -468,9 +725,17 @@ func (a *application) load() error {
 		return err
 	}
 	a.sessions = sessions
-	a.list.Refresh()
+	folders, err := a.store.LoadFolders()
+	if err != nil {
+		return err
+	}
+	a.folders = folders
+	for _, session := range sessions {
+		a.ensureFolder(session.Folder)
+	}
+	a.rebuildSessionRows()
 	if len(sessions) > 0 {
-		a.list.Select(0)
+		a.selectRowForSession(0)
 	} else {
 		a.newSession()
 	}
@@ -485,6 +750,7 @@ func (a *application) newSession() {
 	a.list.UnselectAll()
 	a.selected = -1
 	a.name.SetText("")
+	a.folder.SetText("")
 	a.host.SetText("")
 	a.port.SetText("22")
 	a.username.SetText("")
@@ -498,12 +764,14 @@ func (a *application) selectSession(id widget.ListItemID) {
 	if id < 0 || id >= len(a.sessions) {
 		return
 	}
-	now := time.Now()
-	isDoubleClick := a.selected == id && now.Sub(a.lastSelectTime) < 500*time.Millisecond
-	a.lastSelectTime = now
 	a.selected = id
 	s := a.sessions[id]
+	a.populateSessionForm(s)
+}
+
+func (a *application) populateSessionForm(s config.Session) {
 	a.name.SetText(s.Name)
+	a.folder.SetText(s.Folder)
 	a.host.SetText(s.Host)
 	a.port.SetText(strconv.Itoa(s.Port))
 	a.username.SetText(s.Username)
@@ -515,8 +783,232 @@ func (a *application) selectSession(id widget.ListItemID) {
 	a.password.SetText("")
 	a.keyPath.SetText(s.PrivateKeyPath)
 	a.passphrase.SetText("")
-	if isDoubleClick {
-		a.connect()
+}
+
+func (a *application) rebuildSessionRows() {
+	groups := make(map[string][]int)
+	for _, folder := range a.folders {
+		if folder = strings.TrimSpace(folder); folder != "" {
+			groups[folder] = nil
+		}
+	}
+	for index, session := range a.sessions {
+		folder := strings.TrimSpace(session.Folder)
+		if folder == "" {
+			folder = "未分组"
+		}
+		groups[folder] = append(groups[folder], index)
+	}
+	folders := make([]string, 0, len(groups))
+	for folder := range groups {
+		folders = append(folders, folder)
+	}
+	sort.Strings(folders)
+	rows := make([]sessionRow, 0, len(a.sessions)+len(folders))
+	for _, folder := range folders {
+		rows = append(rows, sessionRow{folder: true, folderName: folder, sessionIndex: -1, label: folder})
+		if a.collapsedFolders[folder] {
+			continue
+		}
+		for _, index := range groups[folder] {
+			rows = append(rows, sessionRow{sessionIndex: index, label: a.sessions[index].Name})
+		}
+	}
+	a.sessionRows = rows
+	if a.list != nil {
+		a.list.Refresh()
+	}
+}
+
+func (a *application) ensureFolder(folder string) {
+	folder = strings.TrimSpace(folder)
+	if folder == "" || folder == "未分组" {
+		return
+	}
+	for _, existing := range a.folders {
+		if existing == folder {
+			return
+		}
+	}
+	a.folders = append(a.folders, folder)
+	sort.Strings(a.folders)
+}
+
+func (a *application) createFolder() {
+	d := dialog.NewEntryDialog("新建文件夹", "文件夹名称", func(name string) {
+		name = strings.TrimSpace(name)
+		if name == "" || name == "未分组" {
+			dialog.ShowInformation("提示", "请输入有效的文件夹名称", a.window)
+			return
+		}
+		before := len(a.folders)
+		a.ensureFolder(name)
+		if len(a.folders) == before {
+			dialog.ShowInformation("提示", "文件夹已存在", a.window)
+			return
+		}
+		if err := a.store.SaveFolders(a.folders); err != nil {
+			a.showError(err)
+			return
+		}
+		a.rebuildSessionRows()
+	}, a.window)
+	d.SetPlaceholder("例如：生产环境")
+	d.Show()
+}
+
+func (a *application) selectSessionRow(id widget.ListItemID) {
+	if id < 0 || id >= len(a.sessionRows) {
+		return
+	}
+	row := a.sessionRows[id]
+	if row.folder {
+		a.collapsedFolders[row.folderName] = !a.collapsedFolders[row.folderName]
+		a.list.UnselectAll()
+		a.rebuildSessionRows()
+		return
+	}
+	a.selected = row.sessionIndex
+	session := a.sessions[row.sessionIndex]
+	// Let List paint the selection before updating the hidden edit form.
+	time.AfterFunc(time.Millisecond, func() {
+		fyne.Do(func() {
+			if a.selected == row.sessionIndex {
+				a.populateSessionForm(session)
+			}
+		})
+	})
+}
+
+func (a *application) connectSessionFromList(id widget.ListItemID) {
+	if id < 0 || id >= len(a.sessionRows) || a.sessionRows[id].folder {
+		return
+	}
+	index := a.sessionRows[id].sessionIndex
+	if index < 0 || index >= len(a.sessions) {
+		return
+	}
+	a.selected = index
+	a.hideSessionManager()
+	a.connectSession(a.sessions[index], false)
+}
+
+func (a *application) editSessionFromList(id widget.ListItemID) {
+	if id < 0 || id >= len(a.sessionRows) {
+		return
+	}
+	if a.sessionRows[id].folder {
+		a.renameFolder(a.sessionRows[id].folderName)
+		return
+	}
+	index := a.sessionRows[id].sessionIndex
+	if index < 0 || index >= len(a.sessions) {
+		return
+	}
+	a.selectSession(index)
+	a.hideSessionManager()
+	a.showConnectionSettings()
+}
+
+func (a *application) deleteSessionFromList(id widget.ListItemID) {
+	if id < 0 || id >= len(a.sessionRows) {
+		return
+	}
+	if a.sessionRows[id].folder {
+		a.deleteFolder(a.sessionRows[id].folderName)
+		return
+	}
+	index := a.sessionRows[id].sessionIndex
+	if index < 0 || index >= len(a.sessions) {
+		return
+	}
+	a.selectSession(index)
+	a.deleteCurrent()
+}
+
+func (a *application) renameFolder(oldName string) {
+	if oldName == "" || oldName == "未分组" {
+		return
+	}
+	d := dialog.NewEntryDialog("编辑文件夹", "文件夹名称", func(newName string) {
+		newName = strings.TrimSpace(newName)
+		if newName == "" || newName == "未分组" || newName == oldName {
+			return
+		}
+		for _, folder := range a.folders {
+			if folder == newName {
+				dialog.ShowInformation("提示", "文件夹已存在", a.window)
+				return
+			}
+		}
+		for index := range a.folders {
+			if a.folders[index] == oldName {
+				a.folders[index] = newName
+			}
+		}
+		for index := range a.sessions {
+			if a.sessions[index].Folder == oldName {
+				a.sessions[index].Folder = newName
+			}
+		}
+		sort.Strings(a.folders)
+		if err := a.store.Save(a.sessions); err != nil {
+			a.showError(err)
+			return
+		}
+		if err := a.store.SaveFolders(a.folders); err != nil {
+			a.showError(err)
+			return
+		}
+		delete(a.collapsedFolders, oldName)
+		a.rebuildSessionRows()
+	}, a.window)
+	d.SetText(oldName)
+	d.Show()
+}
+
+func (a *application) deleteFolder(name string) {
+	if name == "" || name == "未分组" {
+		return
+	}
+	if a.folderHasSessions(name) {
+		dialog.ShowInformation("无法删除", "文件夹下还有会话，请先移动或删除这些会话。", a.window)
+		return
+	}
+	dialog.ShowConfirm("删除文件夹", fmt.Sprintf("确定删除空文件夹“%s”吗？", name), func(ok bool) {
+		if !ok {
+			return
+		}
+		for index, folder := range a.folders {
+			if folder == name {
+				a.folders = append(a.folders[:index], a.folders[index+1:]...)
+				break
+			}
+		}
+		if err := a.store.SaveFolders(a.folders); err != nil {
+			a.showError(err)
+			return
+		}
+		delete(a.collapsedFolders, name)
+		a.rebuildSessionRows()
+	}, a.window)
+}
+
+func (a *application) folderHasSessions(name string) bool {
+	for _, session := range a.sessions {
+		if session.Folder == name {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *application) selectRowForSession(sessionIndex int) {
+	for rowIndex, row := range a.sessionRows {
+		if !row.folder && row.sessionIndex == sessionIndex {
+			a.list.Select(rowIndex)
+			return
+		}
 	}
 }
 
@@ -526,8 +1018,8 @@ func (a *application) formSession() (config.Session, error) {
 		return config.Session{}, errors.New("端口必须是数字")
 	}
 	s := config.Session{
-		Name: a.name.Text, Host: a.host.Text, Port: port, Username: a.username.Text,
-		AuthMethod: "password", PrivateKeyPath: a.keyPath.Text,
+		Name: a.name.Text, Folder: a.folder.Text, Host: a.host.Text, Port: port, Username: a.username.Text,
+		AuthMethod: "password", Password: a.password.Text, PrivateKeyPath: a.keyPath.Text,
 	}
 	if a.auth.Selected == "私钥" {
 		s.AuthMethod = "key"
@@ -535,6 +1027,9 @@ func (a *application) formSession() (config.Session, error) {
 	if a.selected >= 0 && a.selected < len(a.sessions) {
 		previous := a.sessions[a.selected]
 		s.ID = previous.ID
+		if s.AuthMethod == "password" && s.Password == "" {
+			s.Password = previous.Password
+		}
 		// A saved fingerprint belongs to one host and port only. Editing either
 		// must trigger a fresh first-connection confirmation.
 		if strings.EqualFold(strings.TrimSpace(previous.Host), s.Host) && previous.Port == s.Port {
@@ -561,8 +1056,14 @@ func (a *application) saveCurrent() bool {
 		a.showError(err)
 		return false
 	}
-	a.list.Refresh()
-	a.list.Select(a.selected)
+	a.ensureFolder(s.Folder)
+	if err := a.store.SaveFolders(a.folders); err != nil {
+		a.showError(err)
+		return false
+	}
+	a.password.SetText("")
+	a.rebuildSessionRows()
+	a.selectRowForSession(a.selected)
 	a.setStatus("会话已保存")
 	return true
 }
@@ -582,7 +1083,7 @@ func (a *application) deleteCurrent() {
 			a.showError(err)
 			return
 		}
-		a.list.Refresh()
+		a.rebuildSessionRows()
 		a.newSession()
 	}, a.window)
 }
@@ -631,9 +1132,9 @@ func (a *application) resizeSettingsDialog() {
 	if a.settingsDialog == nil {
 		return
 	}
-	height := float32(330)
+	height := float32(390)
 	if a.auth.Selected == "私钥" {
-		height = 450
+		height = 510
 	}
 	a.settingsDialog.Resize(fyne.NewSize(720, height))
 }
@@ -649,7 +1150,7 @@ func (a *application) toggleTerminalOnly(button *widget.Button) {
 		button.SetText("全屏")
 		button.SetIcon(theme.ViewFullScreenIcon())
 		a.window.SetFullScreen(false)
-		a.window.SetContent(container.NewPadded(a.mainSplit))
+		a.window.SetContent(container.NewPadded(a.terminalCard))
 	}
 }
 
@@ -870,6 +1371,60 @@ func (a *application) closeActiveTerminal() {
 	}
 }
 
+func (a *application) tabIndex(tabID string) int {
+	for index, tab := range a.tabs {
+		if tab.id == tabID {
+			return index
+		}
+	}
+	return -1
+}
+
+func (a *application) closeTabsLeftOf(tabID string) {
+	index := a.tabIndex(tabID)
+	if index <= 0 {
+		return
+	}
+	ids := make([]string, index)
+	for i := range ids {
+		ids[i] = a.tabs[i].id
+	}
+	for i := len(ids) - 1; i >= 0; i-- {
+		a.closeTab(ids[i])
+	}
+}
+
+func (a *application) closeTabsRightOf(tabID string) {
+	index := a.tabIndex(tabID)
+	if index < 0 || index >= len(a.tabs)-1 {
+		return
+	}
+	ids := make([]string, 0, len(a.tabs)-index-1)
+	for i := index + 1; i < len(a.tabs); i++ {
+		ids = append(ids, a.tabs[i].id)
+	}
+	for i := len(ids) - 1; i >= 0; i-- {
+		a.closeTab(ids[i])
+	}
+}
+
+func (a *application) showTabContextMenu(tabID string, event *fyne.PointEvent) {
+	if event == nil || a.window == nil {
+		return
+	}
+	index := a.tabIndex(tabID)
+	if index < 0 {
+		return
+	}
+	closeCurrent := fyne.NewMenuItem("关闭当前", func() { a.closeTab(tabID) })
+	closeLeft := fyne.NewMenuItem("关闭左侧", func() { a.closeTabsLeftOf(tabID) })
+	closeRight := fyne.NewMenuItem("关闭右侧", func() { a.closeTabsRightOf(tabID) })
+	closeLeft.Disabled = index == 0
+	closeRight.Disabled = index == len(a.tabs)-1
+	menu := fyne.NewMenu("", closeCurrent, fyne.NewMenuItemSeparator(), closeLeft, closeRight)
+	widget.ShowPopUpMenuAtPosition(menu, a.window.Canvas(), event.AbsolutePosition)
+}
+
 func (a *application) renderTabBar() {
 	if a.tabBarBox == nil {
 		return
@@ -887,6 +1442,9 @@ func (a *application) renderTabBar() {
 				a.closeTab(tab.id)
 			},
 		)
+		item.onSecondary = func(event *fyne.PointEvent) {
+			a.showTabContextMenu(tab.id, event)
+		}
 		a.tabBarBox.Add(item)
 	}
 
@@ -953,6 +1511,7 @@ func (a *application) connect() {
 		a.showError(err)
 		return
 	}
+	a.hideSessionManager()
 	a.connectSession(s, false)
 }
 
@@ -983,7 +1542,7 @@ func (a *application) connectSession(s config.Session, hostApproved bool) {
 		options.PrivateKeyPath = s.PrivateKeyPath
 		options.PrivateKeyPassword = a.passphrase.Text
 	} else {
-		options.Password = a.password.Text
+		options.Password = s.Password
 	}
 	go func() {
 		client, err := sshclient.Connect(context.Background(), options, tabOutputWriter{app: a, tab: tab})
@@ -1035,10 +1594,15 @@ func (a *application) confirmHostKey(s config.Session, unknown *sshclient.Unknow
 		} else {
 			a.sessions = append(a.sessions, s)
 			a.selected = len(a.sessions) - 1
-			a.list.Refresh()
-			a.list.Select(a.selected)
+			a.rebuildSessionRows()
+			a.selectRowForSession(a.selected)
 		}
 		if err := a.store.Save(a.sessions); err != nil {
+			a.showError(err)
+			return
+		}
+		a.ensureFolder(s.Folder)
+		if err := a.store.SaveFolders(a.folders); err != nil {
 			a.showError(err)
 			return
 		}

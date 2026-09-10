@@ -70,6 +70,120 @@ func TestTerminalDisplayPreservesUnderscore(t *testing.T) {
 	}
 }
 
+func TestSessionListDisplaysOnlyName(t *testing.T) {
+	w := test.NewWindow(nil)
+	defer w.Close()
+	a := &application{window: w, selected: -1}
+	a.build()
+	a.sessions = []config.Session{{Name: "生产服务器", Folder: "生产环境", Host: "192.168.2.104", Port: 22, Username: "webuser"}}
+	a.rebuildSessionRows()
+
+	item := a.list.CreateItem()
+	// Row 0 is the folder, row 1 is the session.
+	a.list.UpdateItem(1, item)
+	row, ok := item.(*sessionListRow)
+	if !ok {
+		t.Fatalf("list item type = %T", item)
+	}
+	if row.label.Text != "生产服务器" {
+		t.Fatalf("list label = %q", row.label.Text)
+	}
+	a.list.UpdateItem(0, item)
+	if row.connectButton.Visible() || !row.editButton.Visible() || !row.deleteButton.Visible() {
+		t.Fatal("folder row should show only edit and delete actions")
+	}
+}
+
+func TestSessionFoldersGroupAndCollapse(t *testing.T) {
+	w := test.NewWindow(nil)
+	defer w.Close()
+	a := &application{window: w, selected: -1}
+	a.build()
+	a.sessions = []config.Session{
+		{Name: "web-1", Folder: "生产环境"},
+		{Name: "db-1", Folder: "生产环境"},
+		{Name: "test-1", Folder: "测试环境"},
+	}
+	a.rebuildSessionRows()
+	if len(a.sessionRows) != 5 {
+		t.Fatalf("expanded rows = %d, want 5", len(a.sessionRows))
+	}
+	folder := a.sessionRows[0].folderName
+	a.collapsedFolders[folder] = true
+	a.rebuildSessionRows()
+	if len(a.sessionRows) >= 5 {
+		t.Fatalf("folder did not collapse: %#v", a.sessionRows)
+	}
+}
+
+func TestFolderWithSessionsCannotBeDeleted(t *testing.T) {
+	a := &application{sessions: []config.Session{{Name: "server", Folder: "生产环境"}}}
+	if !a.folderHasSessions("生产环境") {
+		t.Fatal("folder containing a session should be protected from deletion")
+	}
+	if a.folderHasSessions("空文件夹") {
+		t.Fatal("empty folder should be deletable")
+	}
+}
+
+func TestSessionListRowDoubleTapConnects(t *testing.T) {
+	connectedID := -1
+	row := newSessionListRow(nil, func(id widget.ListItemID) { connectedID = id }, nil, nil)
+	row.id = 3
+	test.DoubleTap(row)
+	if connectedID != 3 {
+		t.Fatalf("connected session = %d, want 3", connectedID)
+	}
+}
+
+func TestSessionRowProvidesInlineActions(t *testing.T) {
+	connected, edited, deleted := -1, -1, -1
+	row := newSessionListRow(nil,
+		func(id widget.ListItemID) { connected = id },
+		func(id widget.ListItemID) { edited = id },
+		func(id widget.ListItemID) { deleted = id },
+	)
+	row.id = 2
+	test.Tap(row.connectButton)
+	test.Tap(row.editButton)
+	test.Tap(row.deleteButton)
+	if connected != 2 || edited != 2 || deleted != 2 {
+		t.Fatalf("inline actions = connect:%d edit:%d delete:%d", connected, edited, deleted)
+	}
+}
+
+func TestEditingSessionKeepsSavedPasswordHiddenAndReusable(t *testing.T) {
+	w := test.NewWindow(nil)
+	defer w.Close()
+	a := &application{window: w, selected: -1}
+	a.build()
+	a.sessions = []config.Session{{
+		ID: "saved", Name: "server", Host: "example.com", Port: 22,
+		Username: "root", AuthMethod: "password", Password: "saved-secret",
+	}}
+
+	a.selectSession(0)
+	if a.password.Text != "" {
+		t.Fatal("saved password should not be filled into the edit form")
+	}
+	session, err := a.formSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if session.Password != "saved-secret" {
+		t.Fatalf("form password = %q, want saved password", session.Password)
+	}
+
+	a.password.SetText("replacement")
+	session, err = a.formSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if session.Password != "replacement" {
+		t.Fatalf("form password = %q, want replacement", session.Password)
+	}
+}
+
 func TestTerminalDimensionsGrowWithViewport(t *testing.T) {
 	smallRows, smallColumns := terminalDimensions(fyne.NewSize(800, 500))
 	largeRows, largeColumns := terminalDimensions(fyne.NewSize(1600, 1000))
@@ -188,6 +302,84 @@ func TestTerminalHeaderConnectionNameAndFullScreenButton(t *testing.T) {
 	if a.client != nil {
 		t.Fatal("expected client to be nil after closing active terminal")
 	}
+}
+
+func TestActiveTabConnectsVisuallyToTerminal(t *testing.T) {
+	tab := newTabItemWidget("server", true, statusConnectedColor, nil, nil)
+	renderer := tab.CreateRenderer().(*tabItemRenderer)
+	size := fyne.NewSize(160, 32)
+	renderer.Layout(size)
+	if renderer.bg.FillColor != terminalBackgroundColor {
+		t.Fatalf("active tab background = %#v, terminal = %#v", renderer.bg.FillColor, terminalBackgroundColor)
+	}
+	if renderer.bg.Size().Height != size.Height {
+		t.Fatalf("active tab background height = %v, want %v", renderer.bg.Size().Height, size.Height)
+	}
+	if renderer.bottomBridge.FillColor != terminalBackgroundColor || renderer.bottomBridge.Position().Y >= size.Height {
+		t.Fatal("active tab bottom bridge does not merge into terminal")
+	}
+	inactive := newTabItemWidget("other", false, statusConnectedColor, nil, nil)
+	inactiveRenderer := inactive.CreateRenderer().(*tabItemRenderer)
+	inactiveRenderer.Layout(size)
+	if inactiveRenderer.bg.Size().Height >= size.Height {
+		t.Fatal("inactive tab should preserve its bottom spacing")
+	}
+	_, _, _, alpha := inactiveRenderer.bottomBridge.FillColor.RGBA()
+	if alpha != 0 {
+		t.Fatal("inactive tab should not paint a bottom bridge")
+	}
+}
+
+func TestCloseTabsOnEitherSide(t *testing.T) {
+	w := test.NewWindow(nil)
+	defer w.Close()
+	a := &application{window: w, selected: -1}
+	a.build()
+	second := a.createTab("second", "local", config.Session{})
+	third := a.createTab("third", "local", config.Session{})
+	fourth := a.createTab("fourth", "local", config.Session{})
+	a.tabs = append(a.tabs, second, third, fourth)
+
+	a.closeTabsLeftOf(third.id)
+	if len(a.tabs) != 2 || a.tabs[0].id != third.id || a.tabs[1].id != fourth.id {
+		t.Fatalf("tabs after closing left = %#v", a.tabs)
+	}
+
+	left := a.createTab("left", "local", config.Session{})
+	a.tabs = append([]*terminalTab{left}, a.tabs...)
+	a.closeTabsRightOf(third.id)
+	if len(a.tabs) != 2 || a.tabs[0].id != left.id || a.tabs[1].id != third.id {
+		t.Fatalf("tabs after closing right = %#v", a.tabs)
+	}
+}
+
+func TestTabSecondaryTapIsHandled(t *testing.T) {
+	called := false
+	tab := newTabItemWidget("server", false, statusConnectedColor, nil, nil)
+	tab.onSecondary = func(*fyne.PointEvent) { called = true }
+	tab.TappedSecondary(&fyne.PointEvent{})
+	if !called {
+		t.Fatal("secondary tap did not open the tab menu")
+	}
+}
+
+func TestSessionManagerOpensFromFolderButton(t *testing.T) {
+	w := test.NewWindow(nil)
+	defer w.Close()
+	a := &application{window: w, selected: -1}
+	a.build()
+
+	if a.managerBtn == nil {
+		t.Fatal("session manager folder button was not created")
+	}
+	if a.managerDialog != nil {
+		t.Fatal("session manager should be closed initially")
+	}
+	test.Tap(a.managerBtn)
+	if a.managerDialog == nil {
+		t.Fatal("folder button did not open session manager")
+	}
+	a.managerDialog.Hide()
 }
 
 func TestMultiTabCreationSwitchAndClose(t *testing.T) {
