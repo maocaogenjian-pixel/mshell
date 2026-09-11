@@ -18,6 +18,7 @@ import (
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/driver/desktop"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
@@ -35,6 +36,7 @@ type application struct {
 	sessions         []config.Session
 	folders          []string
 	sessionRows      []sessionRow
+	sessionRowItems  []*sessionListRow
 	collapsedFolders map[string]bool
 	selected         int
 	client           terminalSession
@@ -148,34 +150,46 @@ type sessionRow struct {
 
 type sessionListRow struct {
 	widget.BaseWidget
-	icon          *widget.Icon
-	label         *widget.Label
-	connectButton *widget.Button
-	editButton    *widget.Button
-	deleteButton  *widget.Button
-	id            widget.ListItemID
-	folder        bool
-	onSelect      func(widget.ListItemID)
-	onConnect     func(widget.ListItemID)
-	onEdit        func(widget.ListItemID)
-	onDelete      func(widget.ListItemID)
+	icon           *widget.Icon
+	label          *widget.Label
+	dropBackground *canvas.Rectangle
+	toggleButton   *widget.Button
+	connectButton  *widget.Button
+	editButton     *widget.Button
+	deleteButton   *widget.Button
+	id             widget.ListItemID
+	folder         bool
+	onSelect       func(widget.ListItemID)
+	onConnect      func(widget.ListItemID)
+	onEdit         func(widget.ListItemID)
+	onDelete       func(widget.ListItemID)
+	onDrag         func(widget.ListItemID, fyne.Position, bool)
+	dragPosition   fyne.Position
 }
 
 func newSessionListRow(onSelect, onConnect, onEdit, onDelete func(widget.ListItemID)) *sessionListRow {
 	row := &sessionListRow{
-		icon:      widget.NewIcon(theme.ComputerIcon()),
-		label:     widget.NewLabelWithStyle("会话名称", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-		onSelect:  onSelect,
-		onConnect: onConnect,
-		onEdit:    onEdit,
-		onDelete:  onDelete,
+		icon:           widget.NewIcon(theme.ComputerIcon()),
+		label:          widget.NewLabelWithStyle("会话名称", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+		dropBackground: canvas.NewRectangle(color.NRGBA{R: 32, G: 112, B: 244, A: 42}),
+		onSelect:       onSelect,
+		onConnect:      onConnect,
+		onEdit:         onEdit,
+		onDelete:       onDelete,
 	}
+	row.dropBackground.Hide()
 	row.connectButton = widget.NewButtonWithIcon("", theme.LoginIcon(), func() {
 		if row.onConnect != nil {
 			row.onConnect(row.id)
 		}
 	})
 	row.connectButton.Importance = widget.LowImportance
+	row.toggleButton = widget.NewButtonWithIcon("", theme.MenuDropDownIcon(), func() {
+		if row.onSelect != nil {
+			row.onSelect(row.id)
+		}
+	})
+	row.toggleButton.Importance = widget.LowImportance
 	row.editButton = widget.NewButtonWithIcon("", theme.DocumentCreateIcon(), func() {
 		if row.onEdit != nil {
 			row.onEdit(row.id)
@@ -193,16 +207,18 @@ func newSessionListRow(onSelect, onConnect, onEdit, onDelete func(widget.ListIte
 }
 
 func (r *sessionListRow) CreateRenderer() fyne.WidgetRenderer {
-	return &sessionListRowRenderer{row: r, icon: r.icon, label: r.label, connectButton: r.connectButton, editButton: r.editButton, deleteButton: r.deleteButton}
+	return &sessionListRowRenderer{row: r, icon: r.icon, label: r.label, dropBackground: r.dropBackground, toggleButton: r.toggleButton, connectButton: r.connectButton, editButton: r.editButton, deleteButton: r.deleteButton}
 }
 
 type sessionListRowRenderer struct {
-	row           *sessionListRow
-	icon          *widget.Icon
-	label         *widget.Label
-	connectButton *widget.Button
-	editButton    *widget.Button
-	deleteButton  *widget.Button
+	row            *sessionListRow
+	icon           *widget.Icon
+	label          *widget.Label
+	dropBackground *canvas.Rectangle
+	toggleButton   *widget.Button
+	connectButton  *widget.Button
+	editButton     *widget.Button
+	deleteButton   *widget.Button
 }
 
 // terminalPanelLayout is a border layout without the standard inter-object
@@ -251,11 +267,18 @@ func (r *sessionListRowRenderer) Destroy() {}
 func (r *sessionListRowRenderer) Layout(size fyne.Size) {
 	const iconSize float32 = 20
 	const leftPadding float32 = 8
+	const sessionIndent float32 = 20
 	const gap float32 = 10
 	const actionSize float32 = 30
 	const actionGap float32 = 4
+	left := leftPadding
+	r.dropBackground.Move(fyne.NewPos(0, 0))
+	r.dropBackground.Resize(size)
+	if !r.row.folder {
+		left += sessionIndent
+	}
 	r.icon.Resize(fyne.NewSquareSize(iconSize))
-	r.icon.Move(fyne.NewPos(leftPadding, (size.Height-iconSize)/2))
+	r.icon.Move(fyne.NewPos(left, (size.Height-iconSize)/2))
 	actionsWidth := float32(0)
 	x := size.Width - 4
 	buttons := []*widget.Button{r.deleteButton, r.editButton, r.connectButton}
@@ -274,12 +297,23 @@ func (r *sessionListRowRenderer) Layout(size fyne.Size) {
 		actionsWidth = actionSize*float32(visibleButtons) + actionGap*float32(visibleButtons-1)
 	}
 	labelSize := r.label.MinSize()
-	labelWidth := size.Width - leftPadding - iconSize - gap - actionsWidth - 8
+	labelLeft := left + iconSize + gap
+	labelWidth := size.Width - labelLeft - actionsWidth - 8
+	if r.row.folder && r.toggleButton.Visible() {
+		labelWidth -= actionSize + actionGap
+		if labelWidth > labelSize.Width {
+			labelWidth = labelSize.Width
+		}
+	}
 	if labelWidth < 1 {
 		labelWidth = 1
 	}
 	r.label.Resize(fyne.NewSize(labelWidth, labelSize.Height))
-	r.label.Move(fyne.NewPos(leftPadding+iconSize+gap, (size.Height-labelSize.Height)/2))
+	r.label.Move(fyne.NewPos(labelLeft, (size.Height-labelSize.Height)/2))
+	if r.toggleButton.Visible() {
+		r.toggleButton.Resize(fyne.NewSquareSize(actionSize))
+		r.toggleButton.Move(fyne.NewPos(labelLeft+labelWidth+actionGap, (size.Height-actionSize)/2))
+	}
 }
 
 func (r *sessionListRowRenderer) MinSize() fyne.Size {
@@ -292,12 +326,14 @@ func (r *sessionListRowRenderer) MinSize() fyne.Size {
 }
 
 func (r *sessionListRowRenderer) Objects() []fyne.CanvasObject {
-	return []fyne.CanvasObject{r.icon, r.label, r.connectButton, r.editButton, r.deleteButton}
+	return []fyne.CanvasObject{r.dropBackground, r.icon, r.label, r.toggleButton, r.connectButton, r.editButton, r.deleteButton}
 }
 
 func (r *sessionListRowRenderer) Refresh() {
+	r.dropBackground.Refresh()
 	r.icon.Refresh()
 	r.label.Refresh()
+	r.toggleButton.Refresh()
 	r.connectButton.Refresh()
 	r.editButton.Refresh()
 	r.deleteButton.Refresh()
@@ -307,6 +343,37 @@ func (r *sessionListRow) Tapped(_ *fyne.PointEvent) {
 	if r.onSelect != nil {
 		r.onSelect(r.id)
 	}
+}
+
+func (r *sessionListRow) Dragged(event *fyne.DragEvent) {
+	if r.folder || r.onDrag == nil {
+		return
+	}
+	r.dragPosition = event.AbsolutePosition
+	r.onDrag(r.id, r.dragPosition, false)
+}
+
+func (r *sessionListRow) DragEnd() {
+	if r.folder || r.onDrag == nil {
+		return
+	}
+	r.onDrag(r.id, r.dragPosition, true)
+}
+
+func (r *sessionListRow) Cursor() desktop.Cursor {
+	if r.folder {
+		return desktop.DefaultCursor
+	}
+	return desktop.PointerCursor
+}
+
+func (r *sessionListRow) setDropTarget(target bool) {
+	if target {
+		r.dropBackground.Show()
+	} else {
+		r.dropBackground.Hide()
+	}
+	r.Refresh()
 }
 
 func (r *sessionListRow) DoubleTapped(_ *fyne.PointEvent) {
@@ -580,12 +647,15 @@ func (a *application) build() {
 	a.list = widget.NewList(
 		func() int { return len(a.sessionRows) },
 		func() fyne.CanvasObject {
-			return newSessionListRow(
+			item := newSessionListRow(
 				func(id widget.ListItemID) { a.list.Select(id) },
 				a.connectSessionFromList,
 				a.editSessionFromList,
 				a.deleteSessionFromList,
 			)
+			item.onDrag = a.dragSessionRow
+			a.sessionRowItems = append(a.sessionRowItems, item)
+			return item
 		},
 		func(id widget.ListItemID, object fyne.CanvasObject) {
 			if id >= 0 && id < len(a.sessionRows) {
@@ -596,6 +666,7 @@ func (a *application) build() {
 				item.label.SetText(row.label)
 				if row.folder {
 					item.connectButton.Hide()
+					item.toggleButton.Show()
 					if row.folderName == "未分组" {
 						item.editButton.Hide()
 						item.deleteButton.Hide()
@@ -605,10 +676,13 @@ func (a *application) build() {
 					}
 					if a.collapsedFolders[row.folderName] {
 						item.icon.SetResource(theme.FolderIcon())
+						item.toggleButton.SetIcon(theme.NavigateNextIcon())
 					} else {
 						item.icon.SetResource(theme.FolderOpenIcon())
+						item.toggleButton.SetIcon(theme.MenuDropDownIcon())
 					}
 				} else {
+					item.toggleButton.Hide()
 					item.connectButton.Show()
 					item.editButton.Show()
 					item.deleteButton.Show()
@@ -625,11 +699,6 @@ func (a *application) build() {
 	})
 	newBtn.Importance = widget.HighImportance
 	newFolderBtn := widget.NewButtonWithIcon("新建文件夹", theme.FolderNewIcon(), a.createFolder)
-	sidebarHeader := container.NewBorder(nil, nil,
-		container.NewVBox(
-			widget.NewLabelWithStyle("SSH 会话", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-			widget.NewLabel("选择或创建一个远程连接"),
-		), nil, nil)
 	a.connectBtn = widget.NewButtonWithIcon("连接", theme.LoginIcon(), a.connect)
 	a.connectBtn.Importance = widget.HighImportance
 	a.disconnectBtn = widget.NewButtonWithIcon("断开", theme.LogoutIcon(), a.disconnect)
@@ -637,7 +706,7 @@ func (a *application) build() {
 	sidebarActions := container.NewVBox(
 		container.NewGridWithColumns(2, newBtn, newFolderBtn),
 	)
-	sidebarContent := container.NewBorder(sidebarHeader, sidebarActions, nil, nil, a.list)
+	sidebarContent := container.NewBorder(nil, sidebarActions, nil, nil, a.list)
 	managerTitle := widget.NewLabelWithStyle("会话管理", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 	a.managerCloseBtn = widget.NewButtonWithIcon("", theme.CancelIcon(), a.hideSessionManager)
 	a.managerCloseBtn.Importance = widget.LowImportance
@@ -787,6 +856,7 @@ func (a *application) populateSessionForm(s config.Session) {
 
 func (a *application) rebuildSessionRows() {
 	groups := make(map[string][]int)
+	ungrouped := make([]int, 0)
 	for _, folder := range a.folders {
 		if folder = strings.TrimSpace(folder); folder != "" {
 			groups[folder] = nil
@@ -795,7 +865,8 @@ func (a *application) rebuildSessionRows() {
 	for index, session := range a.sessions {
 		folder := strings.TrimSpace(session.Folder)
 		if folder == "" {
-			folder = "未分组"
+			ungrouped = append(ungrouped, index)
+			continue
 		}
 		groups[folder] = append(groups[folder], index)
 	}
@@ -805,6 +876,9 @@ func (a *application) rebuildSessionRows() {
 	}
 	sort.Strings(folders)
 	rows := make([]sessionRow, 0, len(a.sessions)+len(folders))
+	for _, index := range ungrouped {
+		rows = append(rows, sessionRow{sessionIndex: index, label: a.sessions[index].Name})
+	}
 	for _, folder := range folders {
 		rows = append(rows, sessionRow{folder: true, folderName: folder, sessionIndex: -1, label: folder})
 		if a.collapsedFolders[folder] {
@@ -878,6 +952,67 @@ func (a *application) selectSessionRow(id widget.ListItemID) {
 			}
 		})
 	})
+}
+
+func (a *application) dragSessionRow(sourceID widget.ListItemID, position fyne.Position, finished bool) {
+	target := a.folderRowAt(position)
+	for _, item := range a.sessionRowItems {
+		item.setDropTarget(item == target && !finished)
+	}
+	if !finished || target == nil || sourceID < 0 || sourceID >= len(a.sessionRows) {
+		return
+	}
+	source := a.sessionRows[sourceID]
+	if source.folder || source.sessionIndex < 0 || source.sessionIndex >= len(a.sessions) {
+		return
+	}
+	targetRow := a.sessionRows[target.id]
+	if err := a.moveSessionToFolder(source.sessionIndex, targetRow.folderName); err != nil {
+		a.showError(err)
+		return
+	}
+	a.collapsedFolders[targetRow.folderName] = false
+	a.list.UnselectAll()
+	a.rebuildSessionRows()
+}
+
+func (a *application) folderRowAt(position fyne.Position) *sessionListRow {
+	driver := fyne.CurrentApp().Driver()
+	for _, item := range a.sessionRowItems {
+		if item == nil || !item.Visible() || !item.folder || item.id < 0 || item.id >= len(a.sessionRows) {
+			continue
+		}
+		if driver.CanvasForObject(item) == nil {
+			continue
+		}
+		origin := driver.AbsolutePositionForObject(item)
+		size := item.Size()
+		if position.X >= origin.X && position.X <= origin.X+size.Width &&
+			position.Y >= origin.Y && position.Y <= origin.Y+size.Height {
+			return item
+		}
+	}
+	return nil
+}
+
+func (a *application) moveSessionToFolder(sessionIndex int, folder string) error {
+	if sessionIndex < 0 || sessionIndex >= len(a.sessions) {
+		return errors.New("会话不存在")
+	}
+	folder = strings.TrimSpace(folder)
+	if folder == "" || folder == "未分组" {
+		return errors.New("目标文件夹无效")
+	}
+	previous := a.sessions[sessionIndex].Folder
+	a.sessions[sessionIndex].Folder = folder
+	if a.store != nil {
+		if err := a.store.Save(a.sessions); err != nil {
+			a.sessions[sessionIndex].Folder = previous
+			return err
+		}
+	}
+	a.ensureFolder(folder)
+	return nil
 }
 
 func (a *application) connectSessionFromList(id widget.ListItemID) {

@@ -3,10 +3,12 @@ package ui
 import (
 	"image/png"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/driver/desktop"
 	"fyne.io/fyne/v2/test"
 	"fyne.io/fyne/v2/widget"
 
@@ -116,6 +118,30 @@ func TestSessionFoldersGroupAndCollapse(t *testing.T) {
 	}
 }
 
+func TestUngroupedSessionsAppearFirstWithoutFolderRow(t *testing.T) {
+	w := test.NewWindow(nil)
+	defer w.Close()
+	a := &application{window: w, selected: -1}
+	a.build()
+	a.sessions = []config.Session{
+		{Name: "生产服务器", Folder: "生产环境"},
+		{Name: "本地测试"},
+	}
+	a.rebuildSessionRows()
+
+	if len(a.sessionRows) != 3 {
+		t.Fatalf("rows = %d, want 3", len(a.sessionRows))
+	}
+	if a.sessionRows[0].folder || a.sessionRows[0].label != "本地测试" {
+		t.Fatalf("first row = %#v, want ungrouped session", a.sessionRows[0])
+	}
+	for _, row := range a.sessionRows {
+		if row.folder && row.folderName == "未分组" {
+			t.Fatal("ungrouped folder row should not be displayed")
+		}
+	}
+}
+
 func TestFolderWithSessionsCannotBeDeleted(t *testing.T) {
 	a := &application{sessions: []config.Session{{Name: "server", Folder: "生产环境"}}}
 	if !a.folderHasSessions("生产环境") {
@@ -126,6 +152,28 @@ func TestFolderWithSessionsCannotBeDeleted(t *testing.T) {
 	}
 }
 
+func TestMoveSessionToFolderPersistsAssignment(t *testing.T) {
+	store := config.NewStore(filepath.Join(t.TempDir(), "sessions.json"))
+	a := &application{
+		store:    store,
+		folders:  []string{"生产环境"},
+		sessions: []config.Session{{Name: "server", Host: "127.0.0.1", Port: 22, Username: "root"}},
+	}
+	if err := a.moveSessionToFolder(0, "生产环境"); err != nil {
+		t.Fatal(err)
+	}
+	if a.sessions[0].Folder != "生产环境" {
+		t.Fatalf("folder = %q, want 生产环境", a.sessions[0].Folder)
+	}
+	saved, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(saved) != 1 || saved[0].Folder != "生产环境" {
+		t.Fatalf("saved sessions = %#v", saved)
+	}
+}
+
 func TestSessionListRowDoubleTapConnects(t *testing.T) {
 	connectedID := -1
 	row := newSessionListRow(nil, func(id widget.ListItemID) { connectedID = id }, nil, nil)
@@ -133,6 +181,17 @@ func TestSessionListRowDoubleTapConnects(t *testing.T) {
 	test.DoubleTap(row)
 	if connectedID != 3 {
 		t.Fatalf("connected session = %d, want 3", connectedID)
+	}
+}
+
+func TestSessionRowUsesHandCursorWhenDraggable(t *testing.T) {
+	row := newSessionListRow(nil, nil, nil, nil)
+	if row.Cursor() != desktop.PointerCursor {
+		t.Fatal("session row should use the hand cursor")
+	}
+	row.folder = true
+	if row.Cursor() != desktop.DefaultCursor {
+		t.Fatal("folder row should keep the default cursor")
 	}
 }
 
