@@ -25,6 +25,28 @@ func TestTerminalBufferAppliesBackspaceAcrossChunks(t *testing.T) {
 	}
 }
 
+func TestTerminalBufferCursorUsesDisplayWidthForChinese(t *testing.T) {
+	var buffer TerminalBuffer
+	buffer.Feed([]byte("[root@localhost ~]# 你好A"))
+
+	row, column := buffer.CursorPosition()
+	if row != 0 {
+		t.Fatalf("row = %d, want 0", row)
+	}
+	wantColumn := len("[root@localhost ~]# ") + 5
+	if column != wantColumn {
+		t.Fatalf("column = %d, want %d", column, wantColumn)
+	}
+}
+
+func TestTerminalBufferTabUsesDisplayWidthForChinese(t *testing.T) {
+	var buffer TerminalBuffer
+	got := buffer.Feed([]byte("你\tA"))
+	if got != "你      A" {
+		t.Fatalf("got %q", got)
+	}
+}
+
 func TestTerminalBufferClearScreen(t *testing.T) {
 	var buffer TerminalBuffer
 	buffer.Feed([]byte("old output\n[admin@host ~]% clear"))
@@ -137,5 +159,38 @@ func TestTerminalBufferRestoresPromptAfterTopExits(t *testing.T) {
 	}
 	if buffer.IsAlternateScreen() {
 		t.Fatal("alternate screen should be closed")
+	}
+}
+
+func TestTerminalBufferTrim(t *testing.T) {
+	var buffer TerminalBuffer
+	buffer.MaxCharacters = 10
+	buffer.Feed([]byte("123456789012345"))
+	if got := buffer.Text(); got != "6789012345" {
+		t.Fatalf("got %q, want %q", got, "6789012345")
+	}
+	if len(buffer.Characters) != 10 {
+		t.Fatalf("len = %d, want 10", len(buffer.Characters))
+	}
+	if len(buffer.Styles) != 10 {
+		t.Fatalf("styles len = %d, want 10", len(buffer.Styles))
+	}
+	// Append more to verify capacity reuse
+	buffer.Feed([]byte("abc"))
+	if got := buffer.Text(); got != "9012345abc" {
+		t.Fatalf("got %q, want %q", got, "9012345abc")
+	}
+}
+
+func BenchmarkTerminalBufferFeed(b *testing.B) {
+	data := []byte("2026-09-11 12:00:00 [INFO] application started successfully with 42 workers\r\n")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		var buf TerminalBuffer
+		buf.MaxCharacters = 60_000
+		for j := 0; j < 100; j++ {
+			buf.Feed(data)
+		}
 	}
 }

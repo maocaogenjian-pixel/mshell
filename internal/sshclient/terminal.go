@@ -1,9 +1,13 @@
 package sshclient
 
 import (
+	"bytes"
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf8"
+
+	"github.com/mattn/go-runewidth"
 )
 
 var ansiSequence = regexp.MustCompile(`\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\)|\([0-2A-Z]|[=>]|c|[@-_])`)
@@ -32,6 +36,11 @@ type TerminalBuffer struct {
 }
 
 func (b *TerminalBuffer) Feed(data []byte) string {
+	if bytes.IndexByte(data, 0x1b) == -1 {
+		b.feedText(data)
+		b.trim()
+		return b.Text()
+	}
 	matches := ansiSequence.FindAllIndex(data, -1)
 	start := 0
 	for _, match := range matches {
@@ -73,6 +82,27 @@ func (b *TerminalBuffer) currentRow() int {
 		}
 	}
 	return row
+}
+
+func terminalRuneWidth(value rune) int {
+	width := runewidth.RuneWidth(value)
+	if width < 1 {
+		return 1
+	}
+	return width
+}
+
+func (b *TerminalBuffer) currentColumn() int {
+	start := b.currentLineStart()
+	end := b.Cursor
+	if end > len(b.Characters) {
+		end = len(b.Characters)
+	}
+	column := 0
+	for _, character := range b.Characters[start:end] {
+		column += terminalRuneWidth(character)
+	}
+	return column
 }
 
 // lineStartForRow returns the start of a one-based terminal row. Missing rows
@@ -267,17 +297,17 @@ func parseParam(param string, defaultVal int) int {
 }
 
 func (b *TerminalBuffer) feedText(data []byte) {
-	runes := []rune(string(data))
-	for index := 0; index < len(runes); index++ {
-		r := runes[index]
+	for offset := 0; offset < len(data); {
+		r, size := utf8.DecodeRune(data[offset:])
+		offset += size
 		if r < 32 && r != '\r' && r != '\n' && r != '\t' && r != '\b' {
 			continue
 		}
 		switch r {
 		case '\r':
-			if index+1 < len(runes) && runes[index+1] == '\n' {
+			if offset < len(data) && data[offset] == '\n' {
+				offset++
 				b.newLine()
-				index++
 				continue
 			}
 			b.Cursor = b.currentLineStart()
@@ -288,7 +318,7 @@ func (b *TerminalBuffer) feedText(data []byte) {
 		case '\n':
 			b.newLine()
 		case '\t':
-			spaces := 8 - ((b.Cursor - b.currentLineStart()) % 8)
+			spaces := 8 - (b.currentColumn() % 8)
 			for range spaces {
 				b.writeRune(' ')
 			}
@@ -301,8 +331,13 @@ func (b *TerminalBuffer) feedText(data []byte) {
 func (b *TerminalBuffer) writeRune(value rune) {
 	if b.Cursor < len(b.Characters) {
 		if b.Characters[b.Cursor] == '\n' {
-			b.Characters = append(b.Characters[:b.Cursor], append([]rune{value}, b.Characters[b.Cursor:]...)...)
-			b.Styles = append(b.Styles[:b.Cursor], append([]TerminalStyle{b.CurrentStyle}, b.Styles[b.Cursor:]...)...)
+			b.Characters = append(b.Characters, 0)
+			copy(b.Characters[b.Cursor+1:], b.Characters[b.Cursor:])
+			b.Characters[b.Cursor] = value
+
+			b.Styles = append(b.Styles, TerminalStyle{})
+			copy(b.Styles[b.Cursor+1:], b.Styles[b.Cursor:])
+			b.Styles[b.Cursor] = b.CurrentStyle
 		} else {
 			b.Characters[b.Cursor] = value
 			b.Styles[b.Cursor] = b.CurrentStyle
@@ -491,8 +526,22 @@ func (b *TerminalBuffer) trim() {
 		return
 	}
 	cut := len(b.Characters) - b.MaxCharacters
-	b.Characters = b.Characters[cut:]
-	b.Styles = b.Styles[cut:]
+	n := copy(b.Characters, b.Characters[cut:])
+	b.Characters = b.Characters[:n]
+	nStyles := copy(b.Styles, b.Styles[cut:])
+	b.Styles = b.Styles[:nStyles]
+
+	// If capacity expanded way beyond MaxCharacters during a large burst, shrink it
+	if cap(b.Characters) > b.MaxCharacters*2 {
+		newChars := make([]rune, len(b.Characters), b.MaxCharacters+1024)
+		copy(newChars, b.Characters)
+		b.Characters = newChars
+
+		newStyles := make([]TerminalStyle, len(b.Styles), b.MaxCharacters+1024)
+		copy(newStyles, b.Styles)
+		b.Styles = newStyles
+	}
+
 	b.LineStart -= cut
 	b.Cursor -= cut
 	if b.LineStart < 0 {
@@ -505,6 +554,10 @@ func (b *TerminalBuffer) trim() {
 
 func (b *TerminalBuffer) Text() string { return string(b.Characters) }
 
+func (b *TerminalBuffer) CharactersSlice() []rune { return b.Characters }
+
+func (b *TerminalBuffer) StylesSlice() []TerminalStyle { return b.Styles }
+
 func (b *TerminalBuffer) StylesCopy() []TerminalStyle {
 	return append([]TerminalStyle(nil), b.Styles...)
 }
@@ -515,7 +568,7 @@ func (b *TerminalBuffer) CursorPosition() (row, column int) {
 			row++
 		}
 	}
-	return row, b.Cursor - b.currentLineStart()
+	return row, b.currentColumn()
 }
 
 func (b *TerminalBuffer) Reset() {

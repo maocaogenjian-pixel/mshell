@@ -24,6 +24,7 @@ type Session struct {
 	Password           string `json:"password,omitempty"`
 	PrivateKeyPath     string `json:"private_key_path,omitempty"`
 	HostKeyFingerprint string `json:"host_key_fingerprint,omitempty"`
+	LastConnectedAt    int64  `json:"last_connected_at,omitempty"`
 }
 
 type Store struct {
@@ -56,12 +57,26 @@ func (s *Store) Load() ([]Session, error) {
 	if err := json.Unmarshal(data, &sessions); err != nil {
 		return nil, fmt.Errorf("decode sessions: %w", err)
 	}
+	needsPasswordMigration := false
 	for i := range sessions {
+		password, encrypted, err := s.decryptPassword(sessions[i].Password)
+		if err != nil {
+			return nil, fmt.Errorf("decrypt password for session %q: %w", sessions[i].Name, err)
+		}
+		if sessions[i].Password != "" && !encrypted {
+			needsPasswordMigration = true
+		}
+		sessions[i].Password = password
 		sessions[i] = Normalize(sessions[i])
 	}
 	sort.SliceStable(sessions, func(i, j int) bool {
 		return strings.ToLower(sessions[i].Name) < strings.ToLower(sessions[j].Name)
 	})
+	if needsPasswordMigration {
+		if err := s.Save(sessions); err != nil {
+			return nil, fmt.Errorf("migrate saved passwords: %w", err)
+		}
+	}
 	return sessions, nil
 }
 
@@ -69,7 +84,16 @@ func (s *Store) Save(sessions []Session) error {
 	if err := os.MkdirAll(filepath.Dir(s.path), 0o700); err != nil {
 		return fmt.Errorf("create config directory: %w", err)
 	}
-	data, err := json.MarshalIndent(sessions, "", "  ")
+	storedSessions := make([]Session, len(sessions))
+	copy(storedSessions, sessions)
+	for i := range storedSessions {
+		encrypted, err := s.encryptPassword(storedSessions[i].Password)
+		if err != nil {
+			return fmt.Errorf("encrypt password for session %q: %w", storedSessions[i].Name, err)
+		}
+		storedSessions[i].Password = encrypted
+	}
+	data, err := json.MarshalIndent(storedSessions, "", "  ")
 	if err != nil {
 		return fmt.Errorf("encode sessions: %w", err)
 	}

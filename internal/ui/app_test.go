@@ -91,8 +91,21 @@ func TestSessionListDisplaysOnlyName(t *testing.T) {
 		t.Fatalf("list label = %q", row.label.Text)
 	}
 	a.list.UpdateItem(0, item)
+	if row.connectButton.Visible() || row.editButton.Visible() || row.deleteButton.Visible() {
+		t.Fatal("unhovered folder row should hide all action buttons")
+	}
+	row.MouseIn(nil)
 	if row.connectButton.Visible() || !row.editButton.Visible() || !row.deleteButton.Visible() {
-		t.Fatal("folder row should show only edit and delete actions")
+		t.Fatal("hovered folder row should show only edit and delete actions")
+	}
+
+	a.list.UpdateItem(1, item)
+	if row.connectButton.Visible() || row.editButton.Visible() || row.deleteButton.Visible() {
+		t.Fatal("unhovered session row should hide all action buttons")
+	}
+	row.MouseIn(nil)
+	if !row.connectButton.Visible() || !row.editButton.Visible() || !row.deleteButton.Visible() {
+		t.Fatal("hovered session row should show connect, edit, and delete actions")
 	}
 }
 
@@ -135,6 +148,12 @@ func TestUngroupedSessionsAppearFirstWithoutFolderRow(t *testing.T) {
 	if a.sessionRows[0].folder || a.sessionRows[0].label != "本地测试" {
 		t.Fatalf("first row = %#v, want ungrouped session", a.sessionRows[0])
 	}
+	if a.sessionRows[0].nested {
+		t.Fatal("ungrouped session should be displayed at the top level")
+	}
+	if !a.sessionRows[2].nested {
+		t.Fatal("session inside a folder should remain indented")
+	}
 	for _, row := range a.sessionRows {
 		if row.folder && row.folderName == "未分组" {
 			t.Fatal("ungrouped folder row should not be displayed")
@@ -174,6 +193,42 @@ func TestMoveSessionToFolderPersistsAssignment(t *testing.T) {
 	}
 }
 
+func TestRecentSessionsAreNewestFirstAndLimited(t *testing.T) {
+	a := &application{sessions: []config.Session{
+		{ID: "old", Name: "old", LastConnectedAt: 10},
+		{ID: "never", Name: "never"},
+		{ID: "new", Name: "new", LastConnectedAt: 30},
+		{ID: "middle", Name: "middle", LastConnectedAt: 20},
+	}}
+	recent := a.recentSessions(2)
+	if len(recent) != 2 || recent[0].ID != "new" || recent[1].ID != "middle" {
+		t.Fatalf("recent sessions = %#v", recent)
+	}
+}
+
+func TestSuccessfulConnectionTimestampIsPersisted(t *testing.T) {
+	store := config.NewStore(filepath.Join(t.TempDir(), "sessions.json"))
+	a := &application{
+		store: store,
+		sessions: []config.Session{{
+			ID: "server-1", Name: "server", Host: "127.0.0.1", Port: 22, Username: "root", AuthMethod: "password",
+		}},
+	}
+	if err := a.markSessionConnected("server-1"); err != nil {
+		t.Fatal(err)
+	}
+	if a.sessions[0].LastConnectedAt == 0 {
+		t.Fatal("connection timestamp was not recorded")
+	}
+	saved, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(saved) != 1 || saved[0].LastConnectedAt == 0 {
+		t.Fatalf("saved sessions = %#v", saved)
+	}
+}
+
 func TestSessionListRowDoubleTapConnects(t *testing.T) {
 	connectedID := -1
 	row := newSessionListRow(nil, func(id widget.ListItemID) { connectedID = id }, nil, nil)
@@ -184,14 +239,16 @@ func TestSessionListRowDoubleTapConnects(t *testing.T) {
 	}
 }
 
-func TestSessionRowUsesHandCursorWhenDraggable(t *testing.T) {
+func TestSessionRowUsesMoveCursorWhenDraggable(t *testing.T) {
 	row := newSessionListRow(nil, nil, nil, nil)
-	if row.Cursor() != desktop.PointerCursor {
-		t.Fatal("session row should use the hand cursor")
-	}
-	row.folder = true
+	dragging := false
+	row.dragCursorActive = func() bool { return dragging }
 	if row.Cursor() != desktop.DefaultCursor {
-		t.Fatal("folder row should keep the default cursor")
+		t.Fatal("session row should use the default cursor before dragging")
+	}
+	dragging = true
+	if row.Cursor() != sessionMoveCursor {
+		t.Fatal("session row should use the four-way cursor while dragging")
 	}
 }
 

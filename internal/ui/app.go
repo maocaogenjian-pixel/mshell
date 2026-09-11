@@ -7,6 +7,10 @@ import (
 	"image/color"
 	"io"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -21,13 +25,19 @@ import (
 	"fyne.io/fyne/v2/driver/desktop"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
+	"github.com/mattn/go-runewidth"
 
 	"mshell/internal/config"
 	"mshell/internal/localterminal"
 	"mshell/internal/sshclient"
 )
 
-const maxTerminalCharacters = 250_000
+const (
+	applicationName          = "MShell"
+	applicationVersion       = "6.0.0"
+	nativeApplicationVersion = "V" + applicationVersion
+	maxTerminalCharacters    = 60_000
+)
 
 type application struct {
 	window fyne.Window
@@ -37,60 +47,58 @@ type application struct {
 	folders          []string
 	sessionRows      []sessionRow
 	sessionRowItems  []*sessionListRow
+	draggingSession  bool
 	collapsedFolders map[string]bool
 	selected         int
 	client           terminalSession
 	sessionKind      string
 	connecting       bool
 
-	list             *widget.List
-	name             *widget.Entry
-	folder           *widget.Entry
-	host             *widget.Entry
-	port             *widget.Entry
-	username         *widget.Entry
-	auth             *widget.Select
-	password         *widget.Entry
-	keyPath          *widget.Entry
-	passphrase       *widget.Entry
-	passwordRow      *fyne.Container
-	keyFormRow       *fyne.Container
-	passphraseRow    *fyne.Container
-	terminal         *interactiveTerminal
-	terminalCursor   *canvas.Rectangle
-	terminalViewport *fyne.Container
-	quickCommands    []config.QuickCommand
-	quickCommandsBox *fyne.Container
-	connTitle        *widget.Label
-	status           *widget.Label
-	statusDot        *canvas.Circle
-	tabCloseBtn      *widget.Button
-	newTabBtn        *widget.Button
-	connectBtn       *widget.Button
-	disconnectBtn    *widget.Button
-	settingsForm     fyne.CanvasObject
-	settingsDialog   *dialog.CustomDialog
-	sessionManager   fyne.CanvasObject
-	managerDialog    *widget.PopUp
-	managerBtn       *widget.Button
-	managerCloseBtn  *widget.Button
-	terminalCard     *widget.Card
-	fullScreenBtn    *widget.Button
-	terminalOnly     bool
-	cursorBlinkStop  chan struct{}
-	cursorBlinkPulse chan struct{}
-	cursorBlinkClose sync.Once
+	list                *widget.List
+	name                *widget.Entry
+	folder              *widget.Select
+	host                *widget.Entry
+	port                *widget.Entry
+	username            *widget.Entry
+	auth                *widget.Select
+	password            *widget.Entry
+	keyPath             *widget.Entry
+	passphrase          *widget.Entry
+	passwordRow         *fyne.Container
+	keyFormRow          *fyne.Container
+	passphraseRow       *fyne.Container
+	terminal            *interactiveTerminal
+	terminalCursor      *canvas.Rectangle
+	terminalViewport    *fyne.Container
+	quickCommands       []config.QuickCommand
+	quickCommandsBox    *fyne.Container
+	connTitle           *widget.Label
+	status              *widget.Label
+	statusDot           *canvas.Circle
+	tabCloseBtn         *widget.Button
+	newTabBtn           *widget.Button
+	connectBtn          *widget.Button
+	disconnectBtn       *widget.Button
+	settingsForm        fyne.CanvasObject
+	settingsDialog      *dialog.CustomDialog
+	sessionManager      fyne.CanvasObject
+	managerDialog       *widget.PopUp
+	managerBtn          *widget.Button
+	managerCloseBtn     *widget.Button
+	recentPopup         *widget.PopUp
+	recentBtn           *widget.Button
+	quickCommandsDialog *widget.PopUp
+	terminalCard        *widget.Card
+	fullScreenBtn       *widget.Button
+	terminalOnly        bool
+	cursorBlinkStop     chan struct{}
+	cursorBlinkPulse    chan struct{}
+	cursorBlinkClose    sync.Once
 
 	tabs              []*terminalTab
 	activeTabID       string
 	tabBarBox         *fyne.Container
 	terminalContainer *fyne.Container
-
-	outputMu             sync.Mutex
-	output               sshclient.TerminalBuffer
-	outputQueueMu        sync.Mutex
-	outputQueue          []byte
-	outputFlushScheduled bool
 }
 
 type terminalTab struct {
@@ -143,28 +151,65 @@ type tabCloseBtn struct {
 
 type sessionRow struct {
 	folder       bool
+	nested       bool
 	folderName   string
 	sessionIndex int
 	label        string
 }
 
+type rowActionButton struct {
+	widget.Button
+	row *sessionListRow
+}
+
+func newRowActionButton(icon fyne.Resource, tapped func(), row *sessionListRow) *rowActionButton {
+	b := &rowActionButton{row: row}
+	b.Icon = icon
+	b.OnTapped = tapped
+	b.Importance = widget.LowImportance
+	b.ExtendBaseWidget(b)
+	return b
+}
+
+func (b *rowActionButton) MouseIn(e *desktop.MouseEvent) {
+	b.Button.MouseIn(e)
+	if b.row != nil {
+		b.row.setButtonHovered(true)
+	}
+}
+
+func (b *rowActionButton) MouseOut() {
+	b.Button.MouseOut()
+	if b.row != nil {
+		b.row.setButtonHovered(false)
+	}
+}
+
 type sessionListRow struct {
 	widget.BaseWidget
-	icon           *widget.Icon
-	label          *widget.Label
-	dropBackground *canvas.Rectangle
-	toggleButton   *widget.Button
-	connectButton  *widget.Button
-	editButton     *widget.Button
-	deleteButton   *widget.Button
-	id             widget.ListItemID
-	folder         bool
-	onSelect       func(widget.ListItemID)
-	onConnect      func(widget.ListItemID)
-	onEdit         func(widget.ListItemID)
-	onDelete       func(widget.ListItemID)
-	onDrag         func(widget.ListItemID, fyne.Position, bool)
-	dragPosition   fyne.Position
+	icon             *widget.Icon
+	label            *widget.Label
+	dropBackground   *canvas.Rectangle
+	toggleButton     *widget.Button
+	connectButton    *rowActionButton
+	editButton       *rowActionButton
+	deleteButton     *rowActionButton
+	id               widget.ListItemID
+	folder           bool
+	nested           bool
+	canConnect       bool
+	canEdit          bool
+	canDelete        bool
+	rowHovered       bool
+	buttonHovered    bool
+	hoverTimer       *time.Timer
+	onSelect         func(widget.ListItemID)
+	onConnect        func(widget.ListItemID)
+	onEdit           func(widget.ListItemID)
+	onDelete         func(widget.ListItemID)
+	onDrag           func(widget.ListItemID, fyne.Position, bool)
+	dragCursorActive func() bool
+	dragPosition     fyne.Position
 }
 
 func newSessionListRow(onSelect, onConnect, onEdit, onDelete func(widget.ListItemID)) *sessionListRow {
@@ -178,30 +223,30 @@ func newSessionListRow(onSelect, onConnect, onEdit, onDelete func(widget.ListIte
 		onDelete:       onDelete,
 	}
 	row.dropBackground.Hide()
-	row.connectButton = widget.NewButtonWithIcon("", theme.LoginIcon(), func() {
+	row.connectButton = newRowActionButton(chainLinkIcon, func() {
 		if row.onConnect != nil {
 			row.onConnect(row.id)
 		}
-	})
-	row.connectButton.Importance = widget.LowImportance
+	}, row)
+	row.connectButton.Hide()
 	row.toggleButton = widget.NewButtonWithIcon("", theme.MenuDropDownIcon(), func() {
 		if row.onSelect != nil {
 			row.onSelect(row.id)
 		}
 	})
 	row.toggleButton.Importance = widget.LowImportance
-	row.editButton = widget.NewButtonWithIcon("", theme.DocumentCreateIcon(), func() {
+	row.editButton = newRowActionButton(theme.DocumentCreateIcon(), func() {
 		if row.onEdit != nil {
 			row.onEdit(row.id)
 		}
-	})
-	row.editButton.Importance = widget.LowImportance
-	row.deleteButton = widget.NewButtonWithIcon("", theme.DeleteIcon(), func() {
+	}, row)
+	row.editButton.Hide()
+	row.deleteButton = newRowActionButton(theme.DeleteIcon(), func() {
 		if row.onDelete != nil {
 			row.onDelete(row.id)
 		}
-	})
-	row.deleteButton.Importance = widget.LowImportance
+	}, row)
+	row.deleteButton.Hide()
 	row.ExtendBaseWidget(row)
 	return row
 }
@@ -216,9 +261,9 @@ type sessionListRowRenderer struct {
 	label          *widget.Label
 	dropBackground *canvas.Rectangle
 	toggleButton   *widget.Button
-	connectButton  *widget.Button
-	editButton     *widget.Button
-	deleteButton   *widget.Button
+	connectButton  *rowActionButton
+	editButton     *rowActionButton
+	deleteButton   *rowActionButton
 }
 
 // terminalPanelLayout is a border layout without the standard inter-object
@@ -274,15 +319,27 @@ func (r *sessionListRowRenderer) Layout(size fyne.Size) {
 	left := leftPadding
 	r.dropBackground.Move(fyne.NewPos(0, 0))
 	r.dropBackground.Resize(size)
-	if !r.row.folder {
+	if !r.row.folder && r.row.nested {
 		left += sessionIndent
 	}
 	r.icon.Resize(fyne.NewSquareSize(iconSize))
 	r.icon.Move(fyne.NewPos(left, (size.Height-iconSize)/2))
 	actionsWidth := float32(0)
+	maxButtons := 0
+	if r.row.canDelete {
+		maxButtons++
+	}
+	if r.row.canEdit {
+		maxButtons++
+	}
+	if r.row.canConnect {
+		maxButtons++
+	}
+	if maxButtons > 0 {
+		actionsWidth = actionSize*float32(maxButtons) + actionGap*float32(maxButtons-1)
+	}
 	x := size.Width - 4
-	buttons := []*widget.Button{r.deleteButton, r.editButton, r.connectButton}
-	visibleButtons := 0
+	buttons := []fyne.CanvasObject{r.deleteButton, r.editButton, r.connectButton}
 	for _, button := range buttons {
 		if !button.Visible() {
 			continue
@@ -291,10 +348,6 @@ func (r *sessionListRowRenderer) Layout(size fyne.Size) {
 		button.Resize(fyne.NewSquareSize(actionSize))
 		button.Move(fyne.NewPos(x, (size.Height-actionSize)/2))
 		x -= actionGap
-		visibleButtons++
-	}
-	if visibleButtons > 0 {
-		actionsWidth = actionSize*float32(visibleButtons) + actionGap*float32(visibleButtons-1)
 	}
 	labelSize := r.label.MinSize()
 	labelLeft := left + iconSize + gap
@@ -339,6 +392,76 @@ func (r *sessionListRowRenderer) Refresh() {
 	r.deleteButton.Refresh()
 }
 
+func (r *sessionListRow) checkHoverState() {
+	isHovered := r.rowHovered || r.buttonHovered
+	if isHovered {
+		if r.hoverTimer != nil {
+			r.hoverTimer.Stop()
+			r.hoverTimer = nil
+		}
+		r.updateActionButtons()
+	} else {
+		if r.hoverTimer != nil {
+			r.hoverTimer.Stop()
+		}
+		r.hoverTimer = time.AfterFunc(60*time.Millisecond, func() {
+			fyne.Do(func() {
+				if !r.rowHovered && !r.buttonHovered {
+					r.updateActionButtons()
+				}
+			})
+		})
+	}
+}
+
+func (r *sessionListRow) setButtonHovered(hovered bool) {
+	r.buttonHovered = hovered
+	r.checkHoverState()
+}
+
+func (r *sessionListRow) MouseIn(_ *desktop.MouseEvent) {
+	r.rowHovered = true
+	r.checkHoverState()
+}
+
+func (r *sessionListRow) MouseMoved(_ *desktop.MouseEvent) {
+	if !r.rowHovered {
+		r.rowHovered = true
+		r.checkHoverState()
+	}
+}
+
+func (r *sessionListRow) MouseOut() {
+	r.rowHovered = false
+	r.checkHoverState()
+}
+
+func (r *sessionListRow) updateActionButtons() {
+	isHovered := r.rowHovered || r.buttonHovered
+	if isHovered {
+		if r.canConnect {
+			r.connectButton.Show()
+		} else {
+			r.connectButton.Hide()
+		}
+		if r.canEdit {
+			r.editButton.Show()
+		} else {
+			r.editButton.Hide()
+		}
+		if r.canDelete {
+			r.deleteButton.Show()
+		} else {
+			r.deleteButton.Hide()
+		}
+	} else {
+		r.connectButton.Hide()
+		r.editButton.Hide()
+		r.deleteButton.Hide()
+	}
+	r.Refresh()
+}
+
 func (r *sessionListRow) Tapped(_ *fyne.PointEvent) {
 	if r.onSelect != nil {
 		r.onSelect(r.id)
@@ -361,10 +484,10 @@ func (r *sessionListRow) DragEnd() {
 }
 
 func (r *sessionListRow) Cursor() desktop.Cursor {
-	if r.folder {
-		return desktop.DefaultCursor
+	if r.dragCursorActive != nil && r.dragCursorActive() {
+		return sessionMoveCursor
 	}
-	return desktop.PointerCursor
+	return desktop.DefaultCursor
 }
 
 func (r *sessionListRow) setDropTarget(target bool) {
@@ -567,19 +690,40 @@ func (r *tabItemRenderer) Refresh() {
 	r.closeBox.Refresh()
 }
 
+func startMemoryScavenger() {
+	go func() {
+		ticker := time.NewTicker(45 * time.Second)
+		defer ticker.Stop()
+		for range ticker.C {
+			debug.FreeOSMemory()
+		}
+	}()
+}
+
 func Run() {
+	debug.SetGCPercent(50)
+	startMemoryScavenger()
 	store, err := config.DefaultStore()
 	if err != nil {
 		panic(err)
 	}
+	app.SetMetadata(fyne.AppMetadata{
+		ID:      "com.mshell.client",
+		Name:    applicationName,
+		Version: applicationVersion,
+		Build:   1,
+		Release: true,
+	})
+	setNativeAppMetadata(applicationName, nativeApplicationVersion)
 	fyneApp := app.NewWithID("com.mshell.client")
+	fyneApp.SetIcon(mshellAppIcon)
 	fyneApp.Settings().SetTheme(newAppTheme())
 	w := fyneApp.NewWindow("MShell - SSH 客户端")
+	w.SetIcon(mshellAppIcon)
 	a := &application{
 		window: w, store: store, selected: -1,
 		cursorBlinkStop: make(chan struct{}), cursorBlinkPulse: make(chan struct{}, 1),
 	}
-	a.output.MaxCharacters = maxTerminalCharacters
 	a.build()
 	if err := a.load(); err != nil {
 		a.showError(err)
@@ -605,8 +749,8 @@ func (a *application) build() {
 	}
 	a.name = widget.NewEntry()
 	a.name.SetPlaceHolder("例如：生产服务器")
-	a.folder = widget.NewEntry()
-	a.folder.SetPlaceHolder("例如：生产环境（留空为未分组）")
+	a.folder = widget.NewSelect([]string{"未分组"}, nil)
+	a.folder.SetSelected("未分组")
 	a.host = widget.NewEntry()
 	a.host.SetPlaceHolder("IP 地址或域名")
 	a.port = widget.NewEntry()
@@ -626,18 +770,15 @@ func (a *application) build() {
 	a.keyFormRow = settingsField("私钥文件", keyPicker)
 	a.passphraseRow = settingsField("私钥密码", a.passphrase)
 
+	folderField := settingsField("选择分组", borderedInput(a.folder))
 	generalFields := container.NewGridWithColumns(2,
 		settingsField("会话名称", a.name), settingsField("主机地址", a.host),
 		settingsField("端口", a.port), settingsField("用户名", a.username),
-		settingsField("文件夹", a.folder), container.NewStack(),
 	)
 	authFields := container.NewGridWithColumns(2, settingsField("认证方式", borderedInput(a.auth)), a.passwordRow)
 	form := container.NewVBox(
-		widget.NewLabelWithStyle("基本信息", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-		widget.NewSeparator(),
+		folderField,
 		generalFields,
-		widget.NewLabelWithStyle("认证信息", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-		widget.NewSeparator(),
 		authFields,
 		a.keyFormRow,
 		a.passphraseRow,
@@ -654,6 +795,7 @@ func (a *application) build() {
 				a.deleteSessionFromList,
 			)
 			item.onDrag = a.dragSessionRow
+			item.dragCursorActive = func() bool { return a.draggingSession }
 			a.sessionRowItems = append(a.sessionRowItems, item)
 			return item
 		},
@@ -663,31 +805,39 @@ func (a *application) build() {
 				row := a.sessionRows[id]
 				item.id = id
 				item.folder = row.folder
+				item.nested = row.nested
 				item.label.SetText(row.label)
+				item.rowHovered = false
+				item.buttonHovered = false
+				if item.hoverTimer != nil {
+					item.hoverTimer.Stop()
+					item.hoverTimer = nil
+				}
 				if row.folder {
-					item.connectButton.Hide()
+					item.canConnect = false
 					item.toggleButton.Show()
 					if row.folderName == "未分组" {
-						item.editButton.Hide()
-						item.deleteButton.Hide()
+						item.canEdit = false
+						item.canDelete = false
 					} else {
-						item.editButton.Show()
-						item.deleteButton.Show()
+						item.canEdit = true
+						item.canDelete = true
 					}
 					if a.collapsedFolders[row.folderName] {
 						item.icon.SetResource(theme.FolderIcon())
-						item.toggleButton.SetIcon(theme.NavigateNextIcon())
+						item.toggleButton.SetIcon(theme.MenuExpandIcon())
 					} else {
 						item.icon.SetResource(theme.FolderOpenIcon())
 						item.toggleButton.SetIcon(theme.MenuDropDownIcon())
 					}
 				} else {
 					item.toggleButton.Hide()
-					item.connectButton.Show()
-					item.editButton.Show()
-					item.deleteButton.Show()
+					item.canConnect = true
+					item.canEdit = true
+					item.canDelete = true
 					item.icon.SetResource(theme.ComputerIcon())
 				}
+				item.updateActionButtons()
 			}
 		},
 	)
@@ -699,12 +849,14 @@ func (a *application) build() {
 	})
 	newBtn.Importance = widget.HighImportance
 	newFolderBtn := widget.NewButtonWithIcon("新建文件夹", theme.FolderNewIcon(), a.createFolder)
+	openConfigBtn := widget.NewButtonWithIcon("打开配置目录", theme.FolderOpenIcon(), a.openConfigDirectory)
 	a.connectBtn = widget.NewButtonWithIcon("连接", theme.LoginIcon(), a.connect)
 	a.connectBtn.Importance = widget.HighImportance
 	a.disconnectBtn = widget.NewButtonWithIcon("断开", theme.LogoutIcon(), a.disconnect)
 	a.disconnectBtn.Disable()
 	sidebarActions := container.NewVBox(
 		container.NewGridWithColumns(2, newBtn, newFolderBtn),
+		openConfigBtn,
 	)
 	sidebarContent := container.NewBorder(nil, sidebarActions, nil, nil, a.list)
 	managerTitle := widget.NewLabelWithStyle("会话管理", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
@@ -749,10 +901,13 @@ func (a *application) build() {
 	a.fullScreenBtn.OnTapped = func() { a.toggleTerminalOnly(a.fullScreenBtn) }
 	a.managerBtn = widget.NewButtonWithIcon("", theme.FolderOpenIcon(), a.showSessionManager)
 	a.managerBtn.Importance = widget.LowImportance
+	a.recentBtn = widget.NewButtonWithIcon("", quickConnectIcon, a.toggleRecentConnections)
+	a.recentBtn.Importance = widget.LowImportance
 
 	a.tabBarBox = container.NewHBox()
 	tabScroll := container.NewHScroll(a.tabBarBox)
-	terminalHeader := container.NewBorder(nil, nil, container.NewCenter(a.managerBtn), container.NewCenter(a.fullScreenBtn), tabScroll)
+	terminalTools := container.NewHBox(a.managerBtn, a.recentBtn)
+	terminalHeader := container.NewBorder(nil, nil, container.NewCenter(terminalTools), container.NewCenter(a.fullScreenBtn), tabScroll)
 
 	a.terminalContainer = container.NewStack()
 	quickCommandsPanel := container.NewPadded(quickCommandsBar)
@@ -775,6 +930,7 @@ func (a *application) build() {
 }
 
 func (a *application) showSessionManager() {
+	a.hideRecentConnections()
 	if a.managerDialog == nil {
 		a.managerDialog = widget.NewModalPopUp(a.sessionManager, a.window.Canvas())
 		a.managerDialog.Resize(fyne.NewSize(500, 650))
@@ -782,10 +938,118 @@ func (a *application) showSessionManager() {
 	a.managerDialog.Show()
 }
 
+func (a *application) toggleRecentConnections() {
+	if a.recentPopup != nil && a.recentPopup.Visible() {
+		a.hideRecentConnections()
+		return
+	}
+	recent := a.recentSessions(8)
+	rows := container.NewVBox()
+	if len(recent) == 0 {
+		rows.Add(widget.NewLabel("暂无最近连接"))
+	} else {
+		for _, session := range recent {
+			s := session
+			button := widget.NewButtonWithIcon(s.Name, chainLinkIcon, func() {
+				a.hideRecentConnections()
+				if a.connecting {
+					return
+				}
+				for index := range a.sessions {
+					if a.sessions[index].ID == s.ID {
+						a.selected = index
+						break
+					}
+				}
+				a.connectSession(s, false)
+			})
+			button.Alignment = widget.ButtonAlignLeading
+			button.Importance = widget.LowImportance
+			rows.Add(button)
+		}
+	}
+	content := container.NewPadded(container.NewVBox(
+		widget.NewLabelWithStyle("最近连接", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+		widget.NewSeparator(),
+		rows,
+	))
+	fixed := container.NewGridWrap(fyne.NewSize(280, content.MinSize().Height), content)
+	a.recentPopup = widget.NewPopUp(fixed, a.window.Canvas())
+	a.recentPopup.ShowAtRelativePosition(fyne.NewPos(0, a.recentBtn.Size().Height+4), a.recentBtn)
+}
+
+func (a *application) hideRecentConnections() {
+	if a.recentPopup != nil {
+		a.recentPopup.Hide()
+		a.recentPopup = nil
+	}
+}
+
+func (a *application) recentSessions(limit int) []config.Session {
+	recent := make([]config.Session, 0, len(a.sessions))
+	for _, session := range a.sessions {
+		if session.LastConnectedAt > 0 {
+			recent = append(recent, session)
+		}
+	}
+	sort.SliceStable(recent, func(i, j int) bool {
+		return recent[i].LastConnectedAt > recent[j].LastConnectedAt
+	})
+	if limit > 0 && len(recent) > limit {
+		recent = recent[:limit]
+	}
+	return recent
+}
+
+func (a *application) markSessionConnected(sessionID string) error {
+	if sessionID == "" || a.store == nil {
+		return nil
+	}
+	for index := range a.sessions {
+		if a.sessions[index].ID != sessionID {
+			continue
+		}
+		previous := a.sessions[index].LastConnectedAt
+		a.sessions[index].LastConnectedAt = time.Now().UnixNano()
+		if err := a.store.Save(a.sessions); err != nil {
+			a.sessions[index].LastConnectedAt = previous
+			return fmt.Errorf("保存最近连接失败：%w", err)
+		}
+		return nil
+	}
+	return nil
+}
+
 func (a *application) hideSessionManager() {
 	if a.managerDialog != nil {
 		a.managerDialog.Hide()
 	}
+}
+
+func (a *application) openConfigDirectory() {
+	if a.store == nil {
+		a.showError(errors.New("配置目录不可用"))
+		return
+	}
+	directory := filepath.Dir(a.store.Path())
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		a.showError(fmt.Errorf("创建配置目录失败：%w", err))
+		return
+	}
+	var command *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		command = exec.Command("open", directory)
+	case "windows":
+		command = exec.Command("explorer", directory)
+	default:
+		command = exec.Command("xdg-open", directory)
+	}
+	if err := command.Start(); err != nil {
+		a.showError(fmt.Errorf("打开配置目录失败：%w", err))
+		return
+	}
+	go func() { _ = command.Wait() }()
 }
 
 func (a *application) load() error {
@@ -802,6 +1066,7 @@ func (a *application) load() error {
 	for _, session := range sessions {
 		a.ensureFolder(session.Folder)
 	}
+	a.refreshFolderOptions()
 	a.rebuildSessionRows()
 	if len(sessions) > 0 {
 		a.selectRowForSession(0)
@@ -819,7 +1084,7 @@ func (a *application) newSession() {
 	a.list.UnselectAll()
 	a.selected = -1
 	a.name.SetText("")
-	a.folder.SetText("")
+	a.folder.SetSelected("未分组")
 	a.host.SetText("")
 	a.port.SetText("22")
 	a.username.SetText("")
@@ -840,7 +1105,11 @@ func (a *application) selectSession(id widget.ListItemID) {
 
 func (a *application) populateSessionForm(s config.Session) {
 	a.name.SetText(s.Name)
-	a.folder.SetText(s.Folder)
+	if s.Folder == "" {
+		a.folder.SetSelected("未分组")
+	} else {
+		a.folder.SetSelected(s.Folder)
+	}
 	a.host.SetText(s.Host)
 	a.port.SetText(strconv.Itoa(s.Port))
 	a.username.SetText(s.Username)
@@ -885,7 +1154,7 @@ func (a *application) rebuildSessionRows() {
 			continue
 		}
 		for _, index := range groups[folder] {
-			rows = append(rows, sessionRow{sessionIndex: index, label: a.sessions[index].Name})
+			rows = append(rows, sessionRow{nested: true, sessionIndex: index, label: a.sessions[index].Name})
 		}
 	}
 	a.sessionRows = rows
@@ -908,8 +1177,30 @@ func (a *application) ensureFolder(folder string) {
 	sort.Strings(a.folders)
 }
 
+func (a *application) refreshFolderOptions() {
+	if a.folder == nil {
+		return
+	}
+	current := a.folder.Selected
+	options := make([]string, 0, len(a.folders)+1)
+	options = append(options, "未分组")
+	options = append(options, a.folders...)
+	a.folder.SetOptions(options)
+	found := false
+	for _, option := range options {
+		if option == current {
+			found = true
+			break
+		}
+	}
+	if !found {
+		current = "未分组"
+	}
+	a.folder.SetSelected(current)
+}
+
 func (a *application) createFolder() {
-	d := dialog.NewEntryDialog("新建文件夹", "文件夹名称", func(name string) {
+	a.showFolderNameDialog("新建文件夹", "", func(name string) {
 		name = strings.TrimSpace(name)
 		if name == "" || name == "未分组" {
 			dialog.ShowInformation("提示", "请输入有效的文件夹名称", a.window)
@@ -925,10 +1216,25 @@ func (a *application) createFolder() {
 			a.showError(err)
 			return
 		}
+		a.refreshFolderOptions()
 		a.rebuildSessionRows()
+	})
+}
+
+func (a *application) showFolderNameDialog(title, initial string, onSave func(string)) {
+	entry := widget.NewEntry()
+	entry.SetPlaceHolder("例如：生产环境")
+	entry.SetText(initial)
+	field := settingsField("文件夹名称", entry)
+	content := container.NewGridWrap(fyne.NewSize(380, field.MinSize().Height), field)
+	d := dialog.NewCustomConfirm(title, "保存", "取消", content, func(ok bool) {
+		if ok && onSave != nil {
+			onSave(entry.Text)
+		}
 	}, a.window)
-	d.SetPlaceholder("例如：生产环境")
+	d.Resize(fyne.NewSize(460, 210))
 	d.Show()
+	a.window.Canvas().Focus(entry)
 }
 
 func (a *application) selectSessionRow(id widget.ListItemID) {
@@ -955,6 +1261,7 @@ func (a *application) selectSessionRow(id widget.ListItemID) {
 }
 
 func (a *application) dragSessionRow(sourceID widget.ListItemID, position fyne.Position, finished bool) {
+	a.draggingSession = !finished
 	target := a.folderRowAt(position)
 	for _, item := range a.sessionRowItems {
 		item.setDropTarget(item == target && !finished)
@@ -1012,6 +1319,7 @@ func (a *application) moveSessionToFolder(sessionIndex int, folder string) error
 		}
 	}
 	a.ensureFolder(folder)
+	a.refreshFolderOptions()
 	return nil
 }
 
@@ -1065,7 +1373,7 @@ func (a *application) renameFolder(oldName string) {
 	if oldName == "" || oldName == "未分组" {
 		return
 	}
-	d := dialog.NewEntryDialog("编辑文件夹", "文件夹名称", func(newName string) {
+	a.showFolderNameDialog("编辑文件夹", oldName, func(newName string) {
 		newName = strings.TrimSpace(newName)
 		if newName == "" || newName == "未分组" || newName == oldName {
 			return
@@ -1076,6 +1384,7 @@ func (a *application) renameFolder(oldName string) {
 				return
 			}
 		}
+		selectedFolderRenamed := a.folder.Selected == oldName
 		for index := range a.folders {
 			if a.folders[index] == oldName {
 				a.folders[index] = newName
@@ -1095,11 +1404,13 @@ func (a *application) renameFolder(oldName string) {
 			a.showError(err)
 			return
 		}
+		a.refreshFolderOptions()
+		if selectedFolderRenamed {
+			a.folder.SetSelected(newName)
+		}
 		delete(a.collapsedFolders, oldName)
 		a.rebuildSessionRows()
-	}, a.window)
-	d.SetText(oldName)
-	d.Show()
+	})
 }
 
 func (a *application) deleteFolder(name string) {
@@ -1124,6 +1435,7 @@ func (a *application) deleteFolder(name string) {
 			a.showError(err)
 			return
 		}
+		a.refreshFolderOptions()
 		delete(a.collapsedFolders, name)
 		a.rebuildSessionRows()
 	}, a.window)
@@ -1152,8 +1464,12 @@ func (a *application) formSession() (config.Session, error) {
 	if err != nil {
 		return config.Session{}, errors.New("端口必须是数字")
 	}
+	folder := a.folder.Selected
+	if folder == "未分组" {
+		folder = ""
+	}
 	s := config.Session{
-		Name: a.name.Text, Folder: a.folder.Text, Host: a.host.Text, Port: port, Username: a.username.Text,
+		Name: a.name.Text, Folder: folder, Host: a.host.Text, Port: port, Username: a.username.Text,
 		AuthMethod: "password", Password: a.password.Text, PrivateKeyPath: a.keyPath.Text,
 	}
 	if a.auth.Selected == "私钥" {
@@ -1196,6 +1512,7 @@ func (a *application) saveCurrent() bool {
 		a.showError(err)
 		return false
 	}
+	a.refreshFolderOptions()
 	a.password.SetText("")
 	a.rebuildSessionRows()
 	a.selectRowForSession(a.selected)
@@ -1476,6 +1793,13 @@ func (a *application) closeTab(tabID string) {
 		target.title = "未连接"
 		target.kind = ""
 		target.statusDotColor = statusIdleColor
+		target.outputQueueMu.Lock()
+		target.outputQueue = nil
+		target.outputFlushScheduled = false
+		target.outputQueueMu.Unlock()
+		target.outputMu.Lock()
+		target.output.Reset()
+		target.outputMu.Unlock()
 		target.terminal.SetText("")
 		a.updateTabTerminalCursor(target, "")
 		a.sessionKind = ""
@@ -1485,10 +1809,25 @@ func (a *application) closeTab(tabID string) {
 			a.statusDot.Refresh()
 		}
 		a.renderTabBar()
+		debug.FreeOSMemory()
 		return
 	}
 
-	a.tabs = append(a.tabs[:idx], a.tabs[idx+1:]...)
+	target.outputQueueMu.Lock()
+	target.outputQueue = nil
+	target.outputFlushScheduled = false
+	target.outputQueueMu.Unlock()
+	target.outputMu.Lock()
+	target.output.Reset()
+	target.outputMu.Unlock()
+	target.terminal.SetText("")
+	target.terminal = nil
+	target.terminalViewport = nil
+	target.terminalCursor = nil
+
+	copy(a.tabs[idx:], a.tabs[idx+1:])
+	a.tabs[len(a.tabs)-1] = nil
+	a.tabs = a.tabs[:len(a.tabs)-1]
 	if a.activeTabID == tabID {
 		newIdx := idx
 		if newIdx >= len(a.tabs) {
@@ -1498,6 +1837,7 @@ func (a *application) closeTab(tabID string) {
 	} else {
 		a.renderTabBar()
 	}
+	debug.FreeOSMemory()
 }
 
 func (a *application) closeActiveTerminal() {
@@ -1697,6 +2037,9 @@ func (a *application) connectSession(s config.Session, hostApproved bool) {
 				return
 			}
 			tab.client = client
+			if err := a.markSessionConnected(s.ID); err != nil {
+				a.showError(err)
+			}
 			tab.resizeMu.Lock()
 			tab.appliedRows, tab.appliedColumns = rows, columns
 			tab.resizeMu.Unlock()
@@ -1741,6 +2084,7 @@ func (a *application) confirmHostKey(s config.Session, unknown *sshclient.Unknow
 			a.showError(err)
 			return
 		}
+		a.refreshFolderOptions()
 		a.connectSession(s, true)
 	}, a.window)
 }
@@ -1886,62 +2230,104 @@ func (a *application) clearTerminal() {
 	}
 	tab.outputQueueMu.Lock()
 	tab.outputQueue = nil
+	tab.outputFlushScheduled = false
 	tab.outputQueueMu.Unlock()
 	tab.outputMu.Lock()
 	tab.output.Reset()
 	tab.outputMu.Unlock()
 	tab.terminal.SetText("")
 	a.updateTabTerminalCursor(tab, "")
+	debug.FreeOSMemory()
 }
 
-func styleTerminalGrid(term *interactiveTerminal, text string, styles []sshclient.TerminalStyle) {
-	defaultStyle := &widget.CustomTextGridStyle{
+var (
+	defaultTerminalGridStyle = &widget.CustomTextGridStyle{
 		TextStyle: fyne.TextStyle{Monospace: true},
 		FGColor:   terminalForegroundColor,
 		BGColor:   color.Transparent,
 	}
-	for row := range term.Rows {
-		term.Rows[row].Style = defaultStyle
+	terminalGridStyleCache [17][2]*widget.CustomTextGridStyle
+	initStyleCacheOnce     sync.Once
+)
+
+func getTerminalGridStyle(s sshclient.TerminalStyle) *widget.CustomTextGridStyle {
+	initStyleCacheOnce.Do(func() {
+		for fg := uint8(0); fg <= 16; fg++ {
+			for b := 0; b <= 1; b++ {
+				bold := b == 1
+				var fgColor color.Color = terminalForegroundColor
+				if fg > 0 {
+					fgColor = terminalANSIColor(fg)
+				}
+				terminalGridStyleCache[fg][b] = &widget.CustomTextGridStyle{
+					TextStyle: fyne.TextStyle{Monospace: true, Bold: bold},
+					FGColor:   fgColor,
+					BGColor:   color.Transparent,
+				}
+			}
+		}
+	})
+	fg := s.Foreground
+	if fg > 16 {
+		fg = 0
 	}
-	styleCache := make(map[sshclient.TerminalStyle]*widget.CustomTextGridStyle)
+	boldIdx := 0
+	if s.Bold {
+		boldIdx = 1
+	}
+	return terminalGridStyleCache[fg][boldIdx]
+}
+
+func styleTerminalGridRunes(term *interactiveTerminal, chars []rune, styles []sshclient.TerminalStyle) {
+	for row := range term.Rows {
+		term.Rows[row].Style = defaultTerminalGridStyle
+	}
 	row, column := 0, 0
-	for index, character := range []rune(text) {
+	for index, character := range chars {
 		if character == '\n' {
 			row++
 			column = 0
 			continue
 		}
-		if index < len(styles) && styles[index] != (sshclient.TerminalStyle{}) && row < len(term.Rows) && column < len(term.Rows[row].Cells) {
-			terminalStyle := styles[index]
-			gridStyle := styleCache[terminalStyle]
-			if gridStyle == nil {
-				foreground := terminalANSIColor(terminalStyle.Foreground)
-				gridStyle = &widget.CustomTextGridStyle{
-					TextStyle: fyne.TextStyle{Monospace: true, Bold: terminalStyle.Bold},
-					FGColor:   foreground,
-					BGColor:   color.Transparent,
-				}
-				styleCache[terminalStyle] = gridStyle
-			}
-			term.Rows[row].Cells[column].Style = gridStyle
+		width := runewidth.RuneWidth(character)
+		if width < 1 {
+			width = 1
 		}
-		column++
+		if index < len(styles) && styles[index] != (sshclient.TerminalStyle{}) && row < len(term.Rows) && column < len(term.Rows[row].Cells) {
+			gridStyle := getTerminalGridStyle(styles[index])
+			for offset := 0; offset < width && column+offset < len(term.Rows[row].Cells); offset++ {
+				term.Rows[row].Cells[column+offset].Style = gridStyle
+			}
+		}
+		column += width
 	}
 	term.Refresh()
+}
+
+func styleTerminalGrid(term *interactiveTerminal, text string, styles []sshclient.TerminalStyle) {
+	styleTerminalGridRunes(term, []rune(text), styles)
 }
 
 func (a *application) appendTabOutput(tab *terminalTab, text string) {
 	if tab == nil || text == "" {
 		return
 	}
+	a.appendTabOutputBytes(tab, []byte(text))
+}
+
+func (a *application) appendTabOutputBytes(tab *terminalTab, data []byte) {
+	if tab == nil || len(data) == 0 {
+		return
+	}
 	tab.outputMu.Lock()
-	value := tab.output.Feed([]byte(text))
-	styles := tab.output.StylesCopy()
+	value := tab.output.Feed(data)
+	chars := tab.output.CharactersSlice()
+	styles := tab.output.StylesSlice()
 	cursorRow, cursorColumn := tab.output.CursorPosition()
 	fullScreen := tab.output.IsAlternateScreen()
 	tab.outputMu.Unlock()
 	tab.terminal.SetText(value)
-	styleTerminalGrid(tab.terminal, value, styles)
+	styleTerminalGridRunes(tab.terminal, chars, styles)
 	if !fullScreen {
 		safeScrollToBottom(tab.terminal)
 	}
@@ -1951,7 +2337,7 @@ func (a *application) appendTabOutput(tab *terminalTab, text string) {
 func (a *application) updateTabTerminalCursor(tab *terminalTab, value string) {
 	lines := strings.Split(value, "\n")
 	row := len(lines) - 1
-	column := len([]rune(lines[row]))
+	column := runewidth.StringWidth(lines[row])
 	a.updateTabTerminalCursorAt(tab, row, column)
 }
 
@@ -2107,13 +2493,16 @@ func (a *application) flushTabOutputQueue(tab *terminalTab) {
 		return
 	}
 	tab.outputQueueMu.Lock()
-	data := append([]byte(nil), tab.outputQueue...)
-	tab.outputQueue = tab.outputQueue[:0]
+	if len(tab.outputQueue) == 0 {
+		tab.outputFlushScheduled = false
+		tab.outputQueueMu.Unlock()
+		return
+	}
+	data := tab.outputQueue
+	tab.outputQueue = nil
 	tab.outputFlushScheduled = false
 	tab.outputQueueMu.Unlock()
-	if len(data) > 0 {
-		a.appendTabOutput(tab, string(data))
-	}
+	a.appendTabOutputBytes(tab, data)
 }
 
 func (a *application) queueOutput(data []byte) {
@@ -2296,55 +2685,69 @@ func (a *application) deleteQuickCommand(id string) {
 }
 
 func (a *application) showManageQuickCommandsDialog() {
-	var d *dialog.CustomDialog
-	content := container.NewStack()
-
-	var rebuild func()
-	rebuild = func() {
-		listContainer := container.NewVBox()
-		if len(a.quickCommands) == 0 {
-			listContainer.Add(widget.NewLabel("暂无常用命令，可点击下方按钮添加"))
-		} else {
-			for i := range a.quickCommands {
-				cmd := a.quickCommands[i]
-				nameLabel := widget.NewLabelWithStyle(cmd.Name, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
-				cmdLabel := widget.NewLabel(cmd.Command)
-				cmdInfo := container.NewVBox(nameLabel, cmdLabel)
-
-				editBtn := widget.NewButtonWithIcon("", theme.DocumentCreateIcon(), func() {
-					if d != nil {
-						d.Hide()
-					}
-					a.showEditQuickCommandDialog(cmd)
-				})
-				delBtn := widget.NewButtonWithIcon("", theme.DeleteIcon(), func() {
-					if d != nil {
-						d.Hide()
-					}
-					a.deleteQuickCommand(cmd.ID)
-				})
-				delBtn.Importance = widget.DangerImportance
-				row := container.NewBorder(nil, nil, nil, container.NewHBox(editBtn, delBtn), cmdInfo)
-				listContainer.Add(row)
-				listContainer.Add(widget.NewSeparator())
-			}
-		}
-
-		addBtn := widget.NewButtonWithIcon("添加常用命令", theme.ContentAddIcon(), func() {
-			if d != nil {
-				d.Hide()
-			}
-			a.showAddQuickCommandDialog()
-		})
-		addBtn.Importance = widget.HighImportance
-
-		scroll := container.NewVScroll(listContainer)
-		content.Objects = []fyne.CanvasObject{container.NewBorder(nil, addBtn, nil, nil, scroll)}
-		content.Refresh()
+	if a.quickCommandsDialog != nil {
+		a.quickCommandsDialog.Hide()
+		a.quickCommandsDialog = nil
 	}
 
-	d = dialog.NewCustom("常用命令管理", "关闭", content, a.window)
-	d.Resize(fyne.NewSize(480, 360))
-	rebuild()
-	d.Show()
+	rows := container.NewVBox()
+	if len(a.quickCommands) == 0 {
+		empty := widget.NewLabelWithStyle("暂无常用命令", fyne.TextAlignCenter, fyne.TextStyle{})
+		rows.Add(container.NewPadded(empty))
+	} else {
+		for i := range a.quickCommands {
+			cmd := a.quickCommands[i]
+			nameLabel := widget.NewLabelWithStyle(cmd.Name, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+			commandLabel := widget.NewLabel(cmd.Command)
+			commandLabel.Truncation = fyne.TextTruncateEllipsis
+			info := container.NewVBox(nameLabel, commandLabel)
+
+			editBtn := widget.NewButtonWithIcon("", theme.DocumentCreateIcon(), func() {
+				a.hideQuickCommandsDialog()
+				a.showEditQuickCommandDialog(cmd)
+			})
+			editBtn.Importance = widget.LowImportance
+			deleteBtn := widget.NewButtonWithIcon("", theme.DeleteIcon(), func() {
+				a.hideQuickCommandsDialog()
+				a.deleteQuickCommand(cmd.ID)
+			})
+			deleteBtn.Importance = widget.DangerImportance
+
+			actions := container.NewHBox(
+				container.NewGridWrap(fyne.NewSize(38, 38), editBtn),
+				container.NewGridWrap(fyne.NewSize(38, 38), deleteBtn),
+			)
+			row := container.NewPadded(container.NewBorder(nil, nil, nil, container.NewCenter(actions), info))
+			rows.Add(row)
+			if i < len(a.quickCommands)-1 {
+				rows.Add(widget.NewSeparator())
+			}
+		}
+	}
+
+	addBtn := widget.NewButtonWithIcon("添加常用命令", theme.ContentAddIcon(), func() {
+		a.hideQuickCommandsDialog()
+		a.showAddQuickCommandDialog()
+	})
+	addBtn.Importance = widget.HighImportance
+	closeBtn := widget.NewButtonWithIcon("", theme.CancelIcon(), a.hideQuickCommandsDialog)
+	closeBtn.Importance = widget.LowImportance
+	title := widget.NewLabelWithStyle("常用命令管理", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	header := container.NewBorder(nil, nil, title, closeBtn)
+	footer := container.NewVBox(widget.NewSeparator(), addBtn)
+	list := container.NewVScroll(rows)
+	panel := widget.NewCard("", "", container.NewBorder(header, footer, nil, nil, list))
+	content := container.NewPadded(panel)
+
+	a.quickCommandsDialog = widget.NewModalPopUp(content, a.window.Canvas())
+	a.quickCommandsDialog.Resize(fyne.NewSize(520, 440))
+	a.quickCommandsDialog.Show()
+}
+
+func (a *application) hideQuickCommandsDialog() {
+	if a.quickCommandsDialog == nil {
+		return
+	}
+	a.quickCommandsDialog.Hide()
+	a.quickCommandsDialog = nil
 }
