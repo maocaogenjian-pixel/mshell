@@ -36,6 +36,43 @@ go test ./...
 go build -o bin/mshell ./cmd/mshell
 ```
 
+## 打包成安装软件
+
+### 1. macOS 应用程序与安装包（推荐一键打包）
+
+项目内已内置原生自动化打包脚本，可自动提取高清应用图标并打包：
+
+```bash
+chmod +x ./scripts/package_macos.sh
+./scripts/package_macos.sh
+```
+
+执行后会在 `dist/` 目录下生成：
+- **`MShell.app`**：macOS 应用程序包，可直接双击运行或拖拽到 `/Applications` 文件夹；
+- **`MShell-6.0.0.dmg`**：macOS 磁盘镜像安装包（双击打开后拖拽到 Applications 安装）；
+- **`MShell-6.0.0-macOS.zip`**：可用于发布的 ZIP 压缩包。
+
+### 2. 使用 Fyne 官方 CLI 打包
+
+```bash
+go install fyne.io/fyne/v2/cmd/fyne@latest
+~/go/bin/fyne package -os darwin -src ./cmd/mshell -name MShell -appID com.mshell.client
+```
+
+### 3. 跨平台打包（Windows / Linux）
+
+推荐使用 Fyne 官方跨平台工具 `fyne-cross`（基于 Docker 编译）：
+
+```bash
+go install github.com/fyne-io/fyne-cross@latest
+
+# 打包 Windows (.exe)
+fyne-cross windows -arch=amd64 ./cmd/mshell
+
+# 打包 Linux
+fyne-cross linux -arch=amd64 ./cmd/mshell
+```
+
 ## 下一阶段建议
 
 1. 接入真正的 xterm/VT100 终端组件，支持全屏程序和快捷键。

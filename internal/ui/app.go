@@ -125,6 +125,11 @@ type terminalTab struct {
 	desiredColumns int
 	appliedRows    int
 	appliedColumns int
+
+	inputQueue     chan []byte
+	inputStop      chan struct{}
+	inputCloseOnce sync.Once
+	dirty          bool
 }
 
 type tabOutputWriter struct {
@@ -1650,6 +1655,8 @@ func (a *application) createTab(title string, kind string, session config.Sessio
 		kind:           kind,
 		session:        session,
 		statusDotColor: statusConnectedColor,
+		inputQueue:     make(chan []byte, 256),
+		inputStop:      make(chan struct{}),
 	}
 	tab.output.MaxCharacters = maxTerminalCharacters
 	tab.terminal = newInteractiveTerminal(func(data []byte) {
@@ -1672,6 +1679,27 @@ func (a *application) createTab(title string, kind string, session config.Sessio
 	tab.terminalCursor = canvas.NewRectangle(terminalCursorHidden)
 	cursorLayer := container.NewWithoutLayout(tab.terminalCursor)
 	tab.terminalViewport = container.NewStack(bg, container.NewPadded(tab.terminal), cursorLayer)
+
+	go func(t *terminalTab) {
+		for {
+			select {
+			case <-t.inputStop:
+				return
+			case data, ok := <-t.inputQueue:
+				if !ok {
+					return
+				}
+				if t.client != nil {
+					if err := t.client.Write(data); err != nil {
+						fyne.Do(func() {
+							a.setStatus("终端输入失败")
+						})
+					}
+				}
+			}
+		}
+	}(tab)
+
 	return tab
 }
 
@@ -1747,6 +1775,17 @@ func (a *application) selectTab(tabID string) {
 		a.statusDot.FillColor = tab.statusDotColor
 		a.statusDot.Refresh()
 	}
+	if tab.dirty && tab.terminal != nil {
+		tab.outputMu.Lock()
+		chars := tab.output.CharactersSlice()
+		styles := tab.output.StylesSlice()
+		cursorRow, cursorColumn := tab.output.CursorPosition()
+		fullScreen := tab.output.IsAlternateScreen()
+		tab.outputMu.Unlock()
+		updateTerminalGrid(tab.terminal, chars, styles, fullScreen)
+		a.updateTabTerminalCursorAt(tab, cursorRow, cursorColumn)
+		tab.dirty = false
+	}
 	if a.terminalContainer != nil {
 		a.terminalContainer.Objects = []fyne.CanvasObject{tab.terminalViewport}
 		a.terminalContainer.Refresh()
@@ -1793,6 +1832,14 @@ func (a *application) closeTab(tabID string) {
 		target.title = "未连接"
 		target.kind = ""
 		target.statusDotColor = statusIdleColor
+		for {
+			select {
+			case <-target.inputQueue:
+			default:
+				goto singleTabDrained
+			}
+		}
+	singleTabDrained:
 		target.outputQueueMu.Lock()
 		target.outputQueue = nil
 		target.outputFlushScheduled = false
@@ -1813,6 +1860,9 @@ func (a *application) closeTab(tabID string) {
 		return
 	}
 
+	target.inputCloseOnce.Do(func() {
+		close(target.inputStop)
+	})
 	target.outputQueueMu.Lock()
 	target.outputQueue = nil
 	target.outputFlushScheduled = false
@@ -2162,11 +2212,14 @@ func (a *application) startLocalShell() {
 
 func (a *application) sendTerminalInput(data []byte) {
 	tab := a.activeTab()
-	if tab == nil || tab.client == nil || len(data) == 0 {
+	if tab == nil || len(data) == 0 {
 		return
 	}
-	if err := tab.client.Write(data); err != nil {
-		a.setStatus("终端输入失败")
+	buf := make([]byte, len(data))
+	copy(buf, data)
+	select {
+	case tab.inputQueue <- buf:
+	default:
 	}
 }
 
@@ -2278,34 +2331,64 @@ func getTerminalGridStyle(s sshclient.TerminalStyle) *widget.CustomTextGridStyle
 	return terminalGridStyleCache[fg][boldIdx]
 }
 
-func styleTerminalGridRunes(term *interactiveTerminal, chars []rune, styles []sshclient.TerminalStyle) {
-	for row := range term.Rows {
-		term.Rows[row].Style = defaultTerminalGridStyle
+func updateTerminalGrid(term *interactiveTerminal, chars []rune, styles []sshclient.TerminalStyle, fullScreen bool) {
+	if term == nil {
+		return
 	}
-	row, column := 0, 0
+	if len(chars) == 0 {
+		term.Rows = []widget.TextGridRow{{Cells: nil, Style: defaultTerminalGridStyle}}
+		term.Refresh()
+		return
+	}
+	rowCount := 1
+	for _, c := range chars {
+		if c == '\n' {
+			rowCount++
+		}
+	}
+	rows := make([]widget.TextGridRow, 0, rowCount)
+	cells := make([]widget.TextGridCell, 0, 80)
+
 	for index, character := range chars {
 		if character == '\n' {
-			row++
-			column = 0
+			rows = append(rows, widget.TextGridRow{Cells: cells, Style: defaultTerminalGridStyle})
+			cells = make([]widget.TextGridCell, 0, 80)
 			continue
 		}
+
+		var style widget.TextGridStyle
+		if index < len(styles) && styles[index] != (sshclient.TerminalStyle{}) {
+			style = getTerminalGridStyle(styles[index])
+		}
+
 		width := runewidth.RuneWidth(character)
 		if width < 1 {
 			width = 1
 		}
-		if index < len(styles) && styles[index] != (sshclient.TerminalStyle{}) && row < len(term.Rows) && column < len(term.Rows[row].Cells) {
-			gridStyle := getTerminalGridStyle(styles[index])
-			for offset := 0; offset < width && column+offset < len(term.Rows[row].Cells); offset++ {
-				term.Rows[row].Cells[column+offset].Style = gridStyle
-			}
+		cells = append(cells, widget.TextGridCell{Rune: character, Style: style})
+		for offset := 1; offset < width; offset++ {
+			cells = append(cells, widget.TextGridCell{Rune: ' ', Style: style})
 		}
-		column += width
 	}
-	term.Refresh()
+	rows = append(rows, widget.TextGridRow{Cells: cells, Style: defaultTerminalGridStyle})
+	term.Rows = rows
+
+	if !fullScreen {
+		safeScrollToBottom(term)
+	} else {
+		term.Refresh()
+	}
+}
+
+func styleTerminalGridRunes(term *interactiveTerminal, chars []rune, styles []sshclient.TerminalStyle) {
+	updateTerminalGrid(term, chars, styles, false)
 }
 
 func styleTerminalGrid(term *interactiveTerminal, text string, styles []sshclient.TerminalStyle) {
-	styleTerminalGridRunes(term, []rune(text), styles)
+	if term == nil {
+		return
+	}
+	updateTerminalGrid(term, []rune(text), styles, false)
 }
 
 func (a *application) appendTabOutput(tab *terminalTab, text string) {
@@ -2316,21 +2399,24 @@ func (a *application) appendTabOutput(tab *terminalTab, text string) {
 }
 
 func (a *application) appendTabOutputBytes(tab *terminalTab, data []byte) {
-	if tab == nil || len(data) == 0 {
+	if tab == nil || tab.terminal == nil || len(data) == 0 {
 		return
 	}
 	tab.outputMu.Lock()
-	value := tab.output.Feed(data)
+	tab.output.Process(data)
 	chars := tab.output.CharactersSlice()
 	styles := tab.output.StylesSlice()
 	cursorRow, cursorColumn := tab.output.CursorPosition()
 	fullScreen := tab.output.IsAlternateScreen()
 	tab.outputMu.Unlock()
-	tab.terminal.SetText(value)
-	styleTerminalGridRunes(tab.terminal, chars, styles)
-	if !fullScreen {
-		safeScrollToBottom(tab.terminal)
+
+	if a.activeTab() != tab {
+		tab.dirty = true
+		return
 	}
+	tab.dirty = false
+
+	updateTerminalGrid(tab.terminal, chars, styles, fullScreen)
 	a.updateTabTerminalCursorAt(tab, cursorRow, cursorColumn)
 }
 
@@ -2458,6 +2544,9 @@ func (a *application) stopCursorBlink() {
 // TextGrid initializes its internal scroller lazily. PTY output can arrive
 // before the first frame is rendered, so scrolling must tolerate that window.
 func safeScrollToBottom(terminal *interactiveTerminal) {
+	if terminal == nil {
+		return
+	}
 	defer func() { _ = recover() }()
 	terminal.ScrollToBottom()
 }
@@ -2481,7 +2570,7 @@ func (a *application) queueTabOutput(tab *terminalTab, data []byte) {
 	}
 	tab.outputFlushScheduled = true
 	tab.outputQueueMu.Unlock()
-	time.AfterFunc(16*time.Millisecond, func() {
+	time.AfterFunc(20*time.Millisecond, func() {
 		fyne.Do(func() {
 			a.flushTabOutputQueue(tab)
 		})
@@ -2500,9 +2589,22 @@ func (a *application) flushTabOutputQueue(tab *terminalTab) {
 	}
 	data := tab.outputQueue
 	tab.outputQueue = nil
+	tab.outputQueueMu.Unlock()
+
+	a.appendTabOutputBytes(tab, data)
+
+	tab.outputQueueMu.Lock()
+	if len(tab.outputQueue) > 0 {
+		tab.outputQueueMu.Unlock()
+		time.AfterFunc(25*time.Millisecond, func() {
+			fyne.Do(func() {
+				a.flushTabOutputQueue(tab)
+			})
+		})
+		return
+	}
 	tab.outputFlushScheduled = false
 	tab.outputQueueMu.Unlock()
-	a.appendTabOutputBytes(tab, data)
 }
 
 func (a *application) queueOutput(data []byte) {

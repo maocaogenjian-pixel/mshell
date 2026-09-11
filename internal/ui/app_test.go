@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/driver/desktop"
@@ -594,3 +595,68 @@ func TestCaptureAppUI(t *testing.T) {
 		_ = png.Encode(f, img)
 	}
 }
+
+func TestBackgroundTabDoesNotRenderUntilSelected(t *testing.T) {
+	w := test.NewWindow(nil)
+	defer w.Close()
+	a := &application{window: w, selected: -1}
+	a.build()
+
+	tab1 := a.activeTab()
+	tab2 := a.createTab("远程服务器", "ssh", config.Session{})
+	a.tabs = append(a.tabs, tab2)
+
+	// active tab is tab1
+	a.appendTabOutput(tab2, "background output line 1\n")
+	if !tab2.dirty {
+		t.Fatal("expected tab2 to be marked dirty when receiving background output")
+	}
+	if tab2.terminal.Text() != "" {
+		t.Fatalf("expected tab2 terminal not to render in background, got %q", tab2.terminal.Text())
+	}
+
+	// Switch to tab2
+	a.selectTab(tab2.id)
+	if tab2.dirty {
+		t.Fatal("expected tab2 dirty flag to be cleared after selectTab")
+	}
+	if !strings.Contains(tab2.terminal.Text(), "background output line 1") {
+		t.Fatalf("expected tab2 terminal to render after selection, got %q", tab2.terminal.Text())
+	}
+	_ = tab1
+}
+
+type asyncMockSession struct {
+	mockTerminalSession
+	writeCh chan []byte
+}
+
+func (m *asyncMockSession) Write(data []byte) error {
+	cp := make([]byte, len(data))
+	copy(cp, data)
+	m.writeCh <- cp
+	return nil
+}
+
+func TestSendTerminalInputNonBlocking(t *testing.T) {
+	w := test.NewWindow(nil)
+	defer w.Close()
+	a := &application{window: w, selected: -1}
+	a.build()
+
+	mock := &asyncMockSession{writeCh: make(chan []byte, 10)}
+	tab := a.activeTab()
+	tab.client = mock
+
+	a.sendTerminalInput([]byte("echo hello\r"))
+
+	select {
+	case data := <-mock.writeCh:
+		if string(data) != "echo hello\r" {
+			t.Fatalf("expected input 'echo hello\\r', got %q", string(data))
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("timed out waiting for input delivered to tab.client")
+	}
+}
+

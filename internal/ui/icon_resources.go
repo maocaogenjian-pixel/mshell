@@ -9,8 +9,7 @@ import (
 // consistently in the macOS Dock and on platforms without the chosen font.
 var mshellAppIcon = fyne.NewStaticResource("mshell.svg", []byte(
 	`<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
-  <rect x="24" y="24" width="464" height="464" rx="108" fill="#11151b"/>
-  <rect x="25.5" y="25.5" width="461" height="461" rx="106.5" fill="none" stroke="#343b47" stroke-width="3"/>
+  <rect width="512" height="512" fill="#11151b"/>
   <g fill="none" stroke="#35e27d" stroke-width="18" stroke-linecap="round" stroke-linejoin="round">
     <path d="M42 310V230 M42 238Q58 214 76 238V310 M76 238Q94 214 112 238V310"/>
     <path d="M187 232H154Q132 232 132 251Q132 270 154 270H168Q190 270 190 290Q190 310 168 310H132"/>

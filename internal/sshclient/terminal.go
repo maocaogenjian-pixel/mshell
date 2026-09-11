@@ -35,11 +35,11 @@ type TerminalBuffer struct {
 	savedStyle      TerminalStyle
 }
 
-func (b *TerminalBuffer) Feed(data []byte) string {
+func (b *TerminalBuffer) Process(data []byte) {
 	if bytes.IndexByte(data, 0x1b) == -1 {
 		b.feedText(data)
 		b.trim()
-		return b.Text()
+		return
 	}
 	matches := ansiSequence.FindAllIndex(data, -1)
 	start := 0
@@ -50,6 +50,10 @@ func (b *TerminalBuffer) Feed(data []byte) string {
 	}
 	b.feedText(data[start:])
 	b.trim()
+}
+
+func (b *TerminalBuffer) Feed(data []byte) string {
+	b.Process(data)
 	return b.Text()
 }
 

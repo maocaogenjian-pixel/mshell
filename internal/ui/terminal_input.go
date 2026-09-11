@@ -50,40 +50,41 @@ func (t *interactiveTerminal) TypedRune(value rune) {
 	t.send(buffer)
 }
 
+var terminalKeySequences = map[fyne.KeyName]string{
+	fyne.KeyReturn:    "\r",
+	fyne.KeyEnter:     "\r",
+	fyne.KeyBackspace: "\x7f",
+	fyne.KeyTab:       "\t",
+	fyne.KeyEscape:    "\x1b",
+	fyne.KeyUp:        "\x1b[A",
+	fyne.KeyDown:      "\x1b[B",
+	fyne.KeyRight:     "\x1b[C",
+	fyne.KeyLeft:      "\x1b[D",
+	fyne.KeyHome:      "\x1b[H",
+	fyne.KeyEnd:       "\x1b[F",
+	fyne.KeyDelete:    "\x1b[3~",
+	fyne.KeyInsert:    "\x1b[2~",
+	fyne.KeyPageUp:    "\x1b[5~",
+	fyne.KeyPageDown:  "\x1b[6~",
+	fyne.KeyF1:        "\x1bOP",
+	fyne.KeyF2:        "\x1bOQ",
+	fyne.KeyF3:        "\x1bOR",
+	fyne.KeyF4:        "\x1bOS",
+	fyne.KeyF5:        "\x1b[15~",
+	fyne.KeyF6:        "\x1b[17~",
+	fyne.KeyF7:        "\x1b[18~",
+	fyne.KeyF8:        "\x1b[19~",
+	fyne.KeyF9:        "\x1b[20~",
+	fyne.KeyF10:       "\x1b[21~",
+	fyne.KeyF11:       "\x1b[23~",
+	fyne.KeyF12:       "\x1b[24~",
+}
+
 func (t *interactiveTerminal) TypedKey(event *fyne.KeyEvent) {
 	if event.Name == fyne.KeyEscape && t.onEscape != nil && t.onEscape() {
 		return
 	}
-	sequences := map[fyne.KeyName]string{
-		fyne.KeyReturn:    "\r",
-		fyne.KeyEnter:     "\r",
-		fyne.KeyBackspace: "\x7f",
-		fyne.KeyTab:       "\t",
-		fyne.KeyEscape:    "\x1b",
-		fyne.KeyUp:        "\x1b[A",
-		fyne.KeyDown:      "\x1b[B",
-		fyne.KeyRight:     "\x1b[C",
-		fyne.KeyLeft:      "\x1b[D",
-		fyne.KeyHome:      "\x1b[H",
-		fyne.KeyEnd:       "\x1b[F",
-		fyne.KeyDelete:    "\x1b[3~",
-		fyne.KeyInsert:    "\x1b[2~",
-		fyne.KeyPageUp:    "\x1b[5~",
-		fyne.KeyPageDown:  "\x1b[6~",
-		fyne.KeyF1:        "\x1bOP",
-		fyne.KeyF2:        "\x1bOQ",
-		fyne.KeyF3:        "\x1bOR",
-		fyne.KeyF4:        "\x1bOS",
-		fyne.KeyF5:        "\x1b[15~",
-		fyne.KeyF6:        "\x1b[17~",
-		fyne.KeyF7:        "\x1b[18~",
-		fyne.KeyF8:        "\x1b[19~",
-		fyne.KeyF9:        "\x1b[20~",
-		fyne.KeyF10:       "\x1b[21~",
-		fyne.KeyF11:       "\x1b[23~",
-		fyne.KeyF12:       "\x1b[24~",
-	}
-	if sequence, ok := sequences[event.Name]; ok {
+	if sequence, ok := terminalKeySequences[event.Name]; ok {
 		t.send([]byte(sequence))
 	}
 }
