@@ -14,6 +14,7 @@ import (
 	"fyne.io/fyne/v2/widget"
 
 	"mshell/internal/config"
+	"mshell/internal/sshclient"
 )
 
 func TestAuthenticationFieldsSwitchVisibility(t *testing.T) {
@@ -325,6 +326,47 @@ func (m *mockTerminalSession) Resize(rows, columns int) error {
 }
 func (m *mockTerminalSession) Wait() error  { return nil }
 func (m *mockTerminalSession) Close() error { return nil }
+
+func TestAppendBoundedKeepsNewestOutput(t *testing.T) {
+	queue := appendBounded([]byte("123456"), []byte("789"), 8)
+	if got := string(queue); got != "23456789" {
+		t.Fatalf("unexpected bounded queue: got %q", got)
+	}
+
+	queue = appendBounded(queue, []byte("abcdefghijk"), 8)
+	if got := string(queue); got != "defghijk" {
+		t.Fatalf("oversized write should keep its newest bytes: got %q", got)
+	}
+}
+
+func TestTerminalRenderWindowBoundsLiveGrid(t *testing.T) {
+	var output strings.Builder
+	for i := 0; i < maxRenderedRows+50; i++ {
+		output.WriteString("line\n")
+	}
+	chars := []rune(output.String())
+	styles := make([]sshclient.TerminalStyle, len(chars))
+
+	renderedChars, renderedStyles, cursorRow, _ := terminalRenderWindow(chars, styles, maxRenderedRows+50, 4, false)
+	if rows := strings.Count(string(renderedChars), "\n") + 1; rows > maxRenderedRows {
+		t.Fatalf("rendered rows = %d, want at most %d", rows, maxRenderedRows)
+	}
+	if len(renderedStyles) != len(renderedChars) {
+		t.Fatalf("rendered styles = %d, chars = %d", len(renderedStyles), len(renderedChars))
+	}
+	if cursorRow >= maxRenderedRows {
+		t.Fatalf("adjusted cursor row = %d, want less than %d", cursorRow, maxRenderedRows)
+	}
+
+	longLine := []rune(strings.Repeat("x", maxRenderedCharacters+500))
+	renderedChars, _, _, cursorColumn := terminalRenderWindow(longLine, nil, 0, len(longLine), false)
+	if len(renderedChars) != maxRenderedCharacters {
+		t.Fatalf("rendered long line = %d chars, want %d", len(renderedChars), maxRenderedCharacters)
+	}
+	if cursorColumn != maxRenderedCharacters {
+		t.Fatalf("adjusted cursor column = %d, want %d", cursorColumn, maxRenderedCharacters)
+	}
+}
 
 func TestQuickCommandsInitialStateAndExecution(t *testing.T) {
 	w := test.NewWindow(nil)
@@ -660,3 +702,25 @@ func TestSendTerminalInputNonBlocking(t *testing.T) {
 	}
 }
 
+func TestDisconnectedSSHInputIsNotQueued(t *testing.T) {
+	w := test.NewWindow(nil)
+	defer w.Close()
+	a := &application{window: w, selected: -1, connecting: true}
+	a.build()
+
+	tab := a.activeTab()
+	tab.kind = "ssh"
+	tab.client = nil
+
+	a.sendTerminalInput([]byte("ignored"))
+	if got := len(tab.inputQueue); got != 0 {
+		t.Fatalf("disconnected SSH input queue length = %d, want 0", got)
+	}
+
+	// connecting=true prevents a real connection attempt while still verifying
+	// that Enter follows the disconnected-session path without being queued.
+	a.sendTerminalInput([]byte("\r"))
+	if got := len(tab.inputQueue); got != 0 {
+		t.Fatalf("reconnect Enter queue length = %d, want 0", got)
+	}
+}

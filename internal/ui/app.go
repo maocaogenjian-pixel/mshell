@@ -36,7 +36,11 @@ const (
 	applicationName          = "MShell"
 	applicationVersion       = "6.0.0"
 	nativeApplicationVersion = "V" + applicationVersion
-	maxTerminalCharacters    = 60_000
+	maxTerminalCharacters    = 30_000
+	maxOutputQueueBytes      = 512 * 1024
+	terminalOutputFlushDelay = 60 * time.Millisecond
+	maxRenderedCharacters    = 12_000
+	maxRenderedRows          = 400
 )
 
 type application struct {
@@ -1781,6 +1785,7 @@ func (a *application) selectTab(tabID string) {
 		styles := tab.output.StylesSlice()
 		cursorRow, cursorColumn := tab.output.CursorPosition()
 		fullScreen := tab.output.IsAlternateScreen()
+		chars, styles, cursorRow, cursorColumn = terminalRenderWindow(chars, styles, cursorRow, cursorColumn, fullScreen)
 		tab.outputMu.Unlock()
 		updateTerminalGrid(tab.terminal, chars, styles, fullScreen)
 		a.updateTabTerminalCursorAt(tab, cursorRow, cursorColumn)
@@ -2041,8 +2046,6 @@ func (a *application) connect() {
 }
 
 func (a *application) connectSession(s config.Session, hostApproved bool) {
-	a.connecting = true
-	a.connectBtn.Disable()
 	connName := s.Name
 	if connName == "" {
 		connName = netLabel(s)
@@ -2052,11 +2055,30 @@ func (a *application) connectSession(s config.Session, hostApproved bool) {
 	tab.statusDotColor = statusConnectingColor
 	a.tabs = append(a.tabs, tab)
 	a.selectTab(tab.id)
+	a.connectSessionInTab(tab, s, hostApproved)
+}
+
+func (a *application) reconnectTab(tab *terminalTab) {
+	if tab == nil || tab.kind != "ssh" || tab.client != nil || a.connecting {
+		return
+	}
+	a.connectSessionInTab(tab, tab.session, false)
+}
+
+func (a *application) connectSessionInTab(tab *terminalTab, s config.Session, hostApproved bool) {
+	if tab == nil || a.connecting {
+		return
+	}
+	a.connecting = true
+	a.connectBtn.Disable()
+	tab.statusDotColor = statusConnectingColor
+	a.renderTabBar()
 
 	a.appendTabOutput(tab, "\n--- 正在连接 "+netLabel(s)+" ---\n")
 	if hostApproved && a.selected >= 0 && a.selected < len(a.sessions) {
 		s.HostKeyFingerprint = a.sessions[a.selected].HostKeyFingerprint
 	}
+	tab.session = s
 	rows, columns := terminalDimensions(tab.terminal.Size())
 	options := sshclient.Options{
 		Host: s.Host, Port: s.Port, Username: s.Username,
@@ -2074,14 +2096,16 @@ func (a *application) connectSession(s config.Session, hostApproved bool) {
 		fyne.Do(func() {
 			a.connecting = false
 			if err != nil {
-				a.connectBtn.Enable()
+				if a.activeTab() == tab {
+					a.connectBtn.Enable()
+				}
 				var unknown *sshclient.UnknownHostKeyError
 				if errors.As(err, &unknown) {
-					a.confirmHostKey(s, unknown)
+					a.confirmHostKey(tab, s, unknown)
 					return
 				}
 				tab.statusDotColor = statusErrorColor
-				a.appendTabOutput(tab, "连接失败："+err.Error()+"\n")
+				a.appendTabOutput(tab, "连接失败："+err.Error()+"\n按回车重新连接\n")
 				a.renderTabBar()
 				a.showError(err)
 				return
@@ -2108,7 +2132,7 @@ func (a *application) connectSession(s config.Session, hostApproved bool) {
 	}()
 }
 
-func (a *application) confirmHostKey(s config.Session, unknown *sshclient.UnknownHostKeyError) {
+func (a *application) confirmHostKey(tab *terminalTab, s config.Session, unknown *sshclient.UnknownHostKeyError) {
 	message := fmt.Sprintf("这是首次连接到 %s。\n\n服务器指纹：\n%s\n\n确认信任并保存此指纹吗？", unknown.Address, unknown.Fingerprint)
 	dialog.ShowConfirm("确认服务器身份", message, func(ok bool) {
 		if !ok {
@@ -2135,7 +2159,7 @@ func (a *application) confirmHostKey(s config.Session, unknown *sshclient.Unknow
 			return
 		}
 		a.refreshFolderOptions()
-		a.connectSession(s, true)
+		a.connectSessionInTab(tab, s, true)
 	}, a.window)
 }
 
@@ -2157,9 +2181,9 @@ func (a *application) waitForTabDisconnect(tab *terminalTab, client terminalSess
 			a.appendTabOutput(tab, "\n--- 本机终端已退出 ---\n")
 		} else {
 			if err != nil && !strings.Contains(err.Error(), "closed") && !strings.Contains(err.Error(), "signal: killed") {
-				a.appendTabOutput(tab, "\n--- 远程会话结束："+err.Error()+" ---\n")
+				a.appendTabOutput(tab, "\n--- 远程会话结束："+err.Error()+" ---\n按回车重新连接\n")
 			} else {
-				a.appendTabOutput(tab, "\n--- 连接已断开 ---\n")
+				a.appendTabOutput(tab, "\n--- 连接已断开，按回车重新连接 ---\n")
 			}
 		}
 		a.renderTabBar()
@@ -2213,6 +2237,12 @@ func (a *application) startLocalShell() {
 func (a *application) sendTerminalInput(data []byte) {
 	tab := a.activeTab()
 	if tab == nil || len(data) == 0 {
+		return
+	}
+	if tab.kind == "ssh" && tab.client == nil {
+		if len(data) == 1 && (data[0] == '\r' || data[0] == '\n') {
+			a.reconnectTab(tab)
+		}
 		return
 	}
 	buf := make([]byte, len(data))
@@ -2336,6 +2366,9 @@ func updateTerminalGrid(term *interactiveTerminal, chars []rune, styles []sshcli
 		return
 	}
 	if len(chars) == 0 {
+		for row := range term.Rows {
+			term.Rows[row].Cells = nil
+		}
 		term.Rows = []widget.TextGridRow{{Cells: nil, Style: defaultTerminalGridStyle}}
 		term.Refresh()
 		return
@@ -2346,13 +2379,31 @@ func updateTerminalGrid(term *interactiveTerminal, chars []rune, styles []sshcli
 			rowCount++
 		}
 	}
-	rows := make([]widget.TextGridRow, 0, rowCount)
-	cells := make([]widget.TextGridCell, 0, 80)
+	// Reuse the previous grid storage. Reallocating tens of thousands of cells on
+	// every output flush causes large GC spikes and makes a session slower over
+	// time even though TerminalBuffer itself is bounded.
+	oldRowCount := len(term.Rows)
+	if cap(term.Rows) < rowCount {
+		rows := make([]widget.TextGridRow, rowCount)
+		copy(rows, term.Rows)
+		term.Rows = rows
+	} else {
+		term.Rows = term.Rows[:rowCount]
+	}
+	for row := rowCount; row < oldRowCount; row++ {
+		// Drop cell arrays belonging to rows that disappeared after scrollback
+		// trimming or a screen clear, so their memory can be reclaimed.
+		term.Rows[:oldRowCount][row].Cells = nil
+	}
+
+	row := 0
+	cells := term.Rows[row].Cells[:0]
 
 	for index, character := range chars {
 		if character == '\n' {
-			rows = append(rows, widget.TextGridRow{Cells: cells, Style: defaultTerminalGridStyle})
-			cells = make([]widget.TextGridCell, 0, 80)
+			term.Rows[row] = widget.TextGridRow{Cells: cells, Style: defaultTerminalGridStyle}
+			row++
+			cells = term.Rows[row].Cells[:0]
 			continue
 		}
 
@@ -2370,14 +2421,91 @@ func updateTerminalGrid(term *interactiveTerminal, chars []rune, styles []sshcli
 			cells = append(cells, widget.TextGridCell{Rune: ' ', Style: style})
 		}
 	}
-	rows = append(rows, widget.TextGridRow{Cells: cells, Style: defaultTerminalGridStyle})
-	term.Rows = rows
+	term.Rows[row] = widget.TextGridRow{Cells: cells, Style: defaultTerminalGridStyle}
 
 	if !fullScreen {
 		safeScrollToBottom(term)
 	} else {
 		term.Refresh()
 	}
+}
+
+// terminalRenderWindow separates scrollback storage from the live TextGrid.
+// Fyne recalculates grid layout from every supplied row on each refresh, so
+// feeding it the complete history makes continuous output progressively more
+// expensive. Keep a useful recent window in the widget while TerminalBuffer
+// remains responsible for the larger bounded history.
+func terminalRenderWindow(chars []rune, styles []sshclient.TerminalStyle, cursorRow, cursorColumn int, fullScreen bool) ([]rune, []sshclient.TerminalStyle, int, int) {
+	if fullScreen || (len(chars) <= maxRenderedCharacters && cursorRow < maxRenderedRows) {
+		return chars, styles, cursorRow, cursorColumn
+	}
+
+	start := 0
+	if len(chars) > maxRenderedCharacters {
+		start = len(chars) - maxRenderedCharacters
+		// Prefer beginning on a complete line. A single exceptionally long line
+		// is allowed to start mid-line so it cannot defeat the character bound.
+		for i := start; i < len(chars); i++ {
+			if chars[i] == '\n' {
+				start = i + 1
+				break
+			}
+		}
+	}
+
+	rowsSeen := 0
+	rowStart := 0
+	for i := len(chars) - 1; i >= 0; i-- {
+		if chars[i] != '\n' {
+			continue
+		}
+		rowsSeen++
+		if rowsSeen == maxRenderedRows {
+			rowStart = i + 1
+			break
+		}
+	}
+	if rowStart > start {
+		start = rowStart
+	}
+	if start == 0 {
+		return chars, styles, cursorRow, cursorColumn
+	}
+
+	removedRows := 0
+	for _, character := range chars[:start] {
+		if character == '\n' {
+			removedRows++
+		}
+	}
+	// Cursor-addressed output outside the recent window must remain intact.
+	if cursorRow < removedRows {
+		return chars, styles, cursorRow, cursorColumn
+	}
+	if chars[start-1] != '\n' {
+		removedColumns := 0
+		lineStart := start - 1
+		for lineStart >= 0 && chars[lineStart] != '\n' {
+			lineStart--
+		}
+		for _, character := range chars[lineStart+1 : start] {
+			width := runewidth.RuneWidth(character)
+			if width < 1 {
+				width = 1
+			}
+			removedColumns += width
+		}
+		cursorColumn -= removedColumns
+		if cursorColumn < 0 {
+			cursorColumn = 0
+		}
+	}
+	if start < len(styles) {
+		styles = styles[start:]
+	} else {
+		styles = nil
+	}
+	return chars[start:], styles, cursorRow - removedRows, cursorColumn
 }
 
 func styleTerminalGridRunes(term *interactiveTerminal, chars []rune, styles []sshclient.TerminalStyle) {
@@ -2408,6 +2536,7 @@ func (a *application) appendTabOutputBytes(tab *terminalTab, data []byte) {
 	styles := tab.output.StylesSlice()
 	cursorRow, cursorColumn := tab.output.CursorPosition()
 	fullScreen := tab.output.IsAlternateScreen()
+	chars, styles, cursorRow, cursorColumn = terminalRenderWindow(chars, styles, cursorRow, cursorColumn, fullScreen)
 	tab.outputMu.Unlock()
 
 	if a.activeTab() != tab {
@@ -2563,14 +2692,14 @@ func (a *application) queueTabOutput(tab *terminalTab, data []byte) {
 		return
 	}
 	tab.outputQueueMu.Lock()
-	tab.outputQueue = append(tab.outputQueue, data...)
+	tab.outputQueue = appendBounded(tab.outputQueue, data, maxOutputQueueBytes)
 	if tab.outputFlushScheduled {
 		tab.outputQueueMu.Unlock()
 		return
 	}
 	tab.outputFlushScheduled = true
 	tab.outputQueueMu.Unlock()
-	time.AfterFunc(20*time.Millisecond, func() {
+	time.AfterFunc(terminalOutputFlushDelay, func() {
 		fyne.Do(func() {
 			a.flushTabOutputQueue(tab)
 		})
@@ -2596,7 +2725,7 @@ func (a *application) flushTabOutputQueue(tab *terminalTab) {
 	tab.outputQueueMu.Lock()
 	if len(tab.outputQueue) > 0 {
 		tab.outputQueueMu.Unlock()
-		time.AfterFunc(25*time.Millisecond, func() {
+		time.AfterFunc(terminalOutputFlushDelay, func() {
 			fyne.Do(func() {
 				a.flushTabOutputQueue(tab)
 			})
@@ -2605,6 +2734,30 @@ func (a *application) flushTabOutputQueue(tab *terminalTab) {
 	}
 	tab.outputFlushScheduled = false
 	tab.outputQueueMu.Unlock()
+}
+
+// appendBounded keeps the newest output when a remote command produces data
+// faster than the UI can paint it. SSH still sees a successful write, while the
+// application has a firm upper bound on queued memory instead of growing until
+// the process becomes unresponsive.
+func appendBounded(queue, data []byte, limit int) []byte {
+	if limit <= 0 {
+		return nil
+	}
+	if len(data) >= limit {
+		queue = queue[:0]
+		return append(queue, data[len(data)-limit:]...)
+	}
+	overflow := len(queue) + len(data) - limit
+	if overflow > 0 {
+		if overflow >= len(queue) {
+			queue = queue[:0]
+		} else {
+			copy(queue, queue[overflow:])
+			queue = queue[:len(queue)-overflow]
+		}
+	}
+	return append(queue, data...)
 }
 
 func (a *application) queueOutput(data []byte) {

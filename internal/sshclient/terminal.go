@@ -354,6 +354,17 @@ func (b *TerminalBuffer) writeRune(value rune) {
 }
 
 func (b *TerminalBuffer) newLine() {
+	// Normal shell output appends at the end of the buffer. Handle that hot path
+	// directly instead of finding the current row and then scanning the complete
+	// scrollback buffer again to materialize the next row. Without this shortcut,
+	// long-running sessions become progressively slower as their history grows.
+	if b.Cursor == len(b.Characters) {
+		b.Characters = append(b.Characters, '\n')
+		b.Styles = append(b.Styles, TerminalStyle{})
+		b.Cursor++
+		b.LineStart = b.Cursor
+		return
+	}
 	row := b.currentRow()
 	b.setCursorPosition(row+1, 1)
 }
