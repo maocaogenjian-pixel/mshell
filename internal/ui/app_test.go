@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"fmt"
 	"image/color"
 	"image/png"
 	"os"
@@ -749,5 +750,152 @@ func TestExtendedTerminalColorsReachGrid(t *testing.T) {
 	}
 	if got := terminalANSIColor(256); got != (color.NRGBA{R: 238, G: 238, B: 238, A: 255}) {
 		t.Fatalf("grayscale color=%v", got)
+	}
+}
+
+func BenchmarkBackgroundTerminalOutput(b *testing.B) {
+	app := test.NewApp()
+	defer app.Quit()
+	a := &application{}
+	tab := &terminalTab{terminal: newInteractiveTerminal(nil)}
+	tab.output.MaxCharacters = maxTerminalCharacters
+	chunk := []byte(strings.Repeat("continuous output line\r\n", 128))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		tab.outputFlushScheduled = true
+		a.queueTabOutput(tab, chunk)
+		a.flushTabOutputQueue(tab)
+	}
+}
+
+func BenchmarkPausedTerminalRowSnapshot(b *testing.B) {
+	terminal := &interactiveTerminal{}
+	terminal.Rows = make([]widget.TextGridRow, 400)
+	for i := range terminal.Rows {
+		terminal.Rows[i].Cells = make([]widget.TextGridCell, 80)
+		for j := range terminal.Rows[i].Cells {
+			terminal.Rows[i].Cells[j].Rune = 'x'
+		}
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	var storage []uint64
+	for i := 0; i < b.N; i++ {
+		storage = terminal.rowSignatures(storage)
+	}
+}
+
+func TestTerminalLongLineStorageIsReleasedAfterRewrite(t *testing.T) {
+	app := test.NewApp()
+	defer app.Quit()
+	terminal := newInteractiveTerminal(nil)
+	updateTerminalGrid(terminal, []rune(strings.Repeat("x", 2000)), nil, true)
+	updateTerminalGrid(terminal, []rune("prompt"), nil, true)
+	if terminal.Text() != "prompt" {
+		t.Fatalf("rewritten text=%q", terminal.Text())
+	}
+	if cap(terminal.Rows[0].Cells) > 256 {
+		t.Fatalf("short line retained %d cells", cap(terminal.Rows[0].Cells))
+	}
+}
+
+func TestReusedOutputBatchesPreserveTextAndReleaseBursts(t *testing.T) {
+	app := test.NewApp()
+	defer app.Quit()
+	a := &application{}
+	tab := &terminalTab{terminal: newInteractiveTerminal(nil)}
+	tab.output.MaxCharacters = maxTerminalCharacters
+	var want strings.Builder
+	for i := 0; i < 20; i++ {
+		chunk := fmt.Sprintf("batch %d\r\n", i)
+		want.WriteString(fmt.Sprintf("batch %d\n", i))
+		tab.outputFlushScheduled = true
+		a.queueTabOutput(tab, []byte(chunk))
+		a.flushTabOutputQueue(tab)
+	}
+	if tab.output.Text() != want.String() {
+		t.Fatalf("batch output=%q", tab.output.Text())
+	}
+	if len(tab.outputQueueSpare) != 0 || cap(tab.outputQueueSpare) == 0 {
+		t.Fatal("ordinary output batch was not recycled")
+	}
+	tab.outputFlushScheduled = true
+	a.queueTabOutput(tab, []byte(strings.Repeat("x", 128*1024)))
+	a.flushTabOutputQueue(tab)
+	if tab.outputQueueSpare != nil {
+		t.Fatal("large output burst was retained")
+	}
+}
+
+func TestSessionCopyButtonDuplicatesInSameFolder(t *testing.T) {
+	app := test.NewApp()
+	defer app.Quit()
+	window := test.NewWindow(nil)
+	defer window.Close()
+	store := config.NewStore(filepath.Join(t.TempDir(), "sessions.json"))
+	a := &application{window: window, store: store, selected: -1}
+	a.build()
+	original := config.Session{ID: "original", Name: "生产服务器", Folder: "生产环境", Host: "192.0.2.10", Port: 2222, Username: "admin", AuthMethod: "password", Password: "test-password", PrivateKeyPath: "/test/key", HostKeyFingerprint: "SHA256:test", LastConnectedAt: 123}
+	a.sessions = []config.Session{original, {ID: "other", Name: "另一台", Folder: "生产环境"}}
+	a.rebuildSessionRows()
+	item := a.list.CreateItem().(*sessionListRow)
+	a.list.UpdateItem(0, item)
+	item.MouseIn(nil)
+	if item.copyButton.Visible() {
+		t.Fatal("folder has a copy button")
+	}
+	a.list.UpdateItem(1, item)
+	item.MouseIn(nil)
+	if !item.copyButton.Visible() || item.copyButton.Text != "复制" {
+		t.Fatal("session copy button is missing")
+	}
+	test.Tap(item.copyButton)
+	if len(a.sessions) != 3 {
+		t.Fatalf("session count=%d", len(a.sessions))
+	}
+	duplicate := a.sessions[1]
+	if duplicate.ID == "" || duplicate.ID == original.ID {
+		t.Fatal("copy did not get a new ID")
+	}
+	if duplicate.Name != "生产服务器（副本）" || duplicate.LastConnectedAt != 0 {
+		t.Fatalf("copy metadata=%+v", duplicate)
+	}
+	duplicate.ID = original.ID
+	duplicate.Name = original.Name
+	duplicate.LastConnectedAt = original.LastConnectedAt
+	if duplicate != original {
+		t.Fatal("copy did not retain the original connection settings")
+	}
+	if a.sessions[0] != original || a.sessions[2].ID != "other" {
+		t.Fatal("copy moved or changed original sessions")
+	}
+	stored, err := store.Load()
+	if err != nil || len(stored) != 3 {
+		t.Fatalf("saved copies=%d err=%v", len(stored), err)
+	}
+	_, err = a.duplicateSession(0)
+	if err != nil || a.sessions[1].Name != "生产服务器（副本） 2" {
+		t.Fatal("repeated copy did not use a unique name")
+	}
+}
+
+func TestCopySessionSaveFailureLeavesConfigurationIntact(t *testing.T) {
+	dir := t.TempDir()
+	blockingFile := filepath.Join(dir, "file")
+	if err := os.WriteFile(blockingFile, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	original := config.Session{ID: "original", Name: "local", Folder: "", Host: "localhost", Port: 22}
+	a := &application{store: config.NewStore(filepath.Join(blockingFile, "sessions.json")), sessions: []config.Session{original}}
+	if _, err := a.duplicateSession(0); err == nil {
+		t.Fatal("copy unexpectedly saved to invalid path")
+	}
+	if len(a.sessions) != 1 || a.sessions[0] != original {
+		t.Fatal("failed save changed configuration")
+	}
+	a.store = nil
+	if _, err := a.duplicateSession(0); err != nil || a.sessions[1].Folder != "" {
+		t.Fatal("ungrouped copy did not remain ungrouped")
 	}
 }

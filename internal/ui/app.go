@@ -121,6 +121,7 @@ type terminalTab struct {
 	output               sshclient.TerminalBuffer
 	outputQueueMu        sync.Mutex
 	outputQueue          []byte
+	outputQueueSpare     []byte
 	outputFlushScheduled bool
 
 	resizeMu       sync.Mutex
@@ -202,12 +203,14 @@ type sessionListRow struct {
 	toggleButton     *widget.Button
 	connectButton    *rowActionButton
 	editButton       *rowActionButton
+	copyButton       *rowActionButton
 	deleteButton     *rowActionButton
 	id               widget.ListItemID
 	folder           bool
 	nested           bool
 	canConnect       bool
 	canEdit          bool
+	canCopy          bool
 	canDelete        bool
 	rowHovered       bool
 	buttonHovered    bool
@@ -215,6 +218,7 @@ type sessionListRow struct {
 	onSelect         func(widget.ListItemID)
 	onConnect        func(widget.ListItemID)
 	onEdit           func(widget.ListItemID)
+	onCopy           func(widget.ListItemID)
 	onDelete         func(widget.ListItemID)
 	onDrag           func(widget.ListItemID, fyne.Position, bool)
 	dragCursorActive func() bool
@@ -250,6 +254,13 @@ func newSessionListRow(onSelect, onConnect, onEdit, onDelete func(widget.ListIte
 		}
 	}, row)
 	row.editButton.Hide()
+	row.copyButton = newRowActionButton(theme.ContentCopyIcon(), func() {
+		if row.onCopy != nil {
+			row.onCopy(row.id)
+		}
+	}, row)
+	row.copyButton.Text = "复制"
+	row.copyButton.Hide()
 	row.deleteButton = newRowActionButton(theme.DeleteIcon(), func() {
 		if row.onDelete != nil {
 			row.onDelete(row.id)
@@ -261,7 +272,7 @@ func newSessionListRow(onSelect, onConnect, onEdit, onDelete func(widget.ListIte
 }
 
 func (r *sessionListRow) CreateRenderer() fyne.WidgetRenderer {
-	return &sessionListRowRenderer{row: r, icon: r.icon, label: r.label, dropBackground: r.dropBackground, toggleButton: r.toggleButton, connectButton: r.connectButton, editButton: r.editButton, deleteButton: r.deleteButton}
+	return &sessionListRowRenderer{row: r, icon: r.icon, label: r.label, dropBackground: r.dropBackground, toggleButton: r.toggleButton, connectButton: r.connectButton, editButton: r.editButton, copyButton: r.copyButton, deleteButton: r.deleteButton}
 }
 
 type sessionListRowRenderer struct {
@@ -272,6 +283,7 @@ type sessionListRowRenderer struct {
 	toggleButton   *widget.Button
 	connectButton  *rowActionButton
 	editButton     *rowActionButton
+	copyButton     *rowActionButton
 	deleteButton   *rowActionButton
 }
 
@@ -347,14 +359,21 @@ func (r *sessionListRowRenderer) Layout(size fyne.Size) {
 	if maxButtons > 0 {
 		actionsWidth = actionSize*float32(maxButtons) + actionGap*float32(maxButtons-1)
 	}
+	if r.row.canCopy {
+		actionsWidth += 60 + actionGap
+	}
 	x := size.Width - 4
-	buttons := []fyne.CanvasObject{r.deleteButton, r.editButton, r.connectButton}
+	buttons := []fyne.CanvasObject{r.deleteButton, r.editButton, r.copyButton, r.connectButton}
 	for _, button := range buttons {
 		if !button.Visible() {
 			continue
 		}
-		x -= actionSize
-		button.Resize(fyne.NewSquareSize(actionSize))
+		width := actionSize
+		if button == r.copyButton {
+			width = 60
+		}
+		x -= width
+		button.Resize(fyne.NewSize(width, actionSize))
 		button.Move(fyne.NewPos(x, (size.Height-actionSize)/2))
 		x -= actionGap
 	}
@@ -388,7 +407,7 @@ func (r *sessionListRowRenderer) MinSize() fyne.Size {
 }
 
 func (r *sessionListRowRenderer) Objects() []fyne.CanvasObject {
-	return []fyne.CanvasObject{r.dropBackground, r.icon, r.label, r.toggleButton, r.connectButton, r.editButton, r.deleteButton}
+	return []fyne.CanvasObject{r.dropBackground, r.icon, r.label, r.toggleButton, r.connectButton, r.copyButton, r.editButton, r.deleteButton}
 }
 
 func (r *sessionListRowRenderer) Refresh() {
@@ -397,6 +416,7 @@ func (r *sessionListRowRenderer) Refresh() {
 	r.label.Refresh()
 	r.toggleButton.Refresh()
 	r.connectButton.Refresh()
+	r.copyButton.Refresh()
 	r.editButton.Refresh()
 	r.deleteButton.Refresh()
 }
@@ -453,6 +473,11 @@ func (r *sessionListRow) updateActionButtons() {
 		} else {
 			r.connectButton.Hide()
 		}
+		if r.canCopy {
+			r.copyButton.Show()
+		} else {
+			r.copyButton.Hide()
+		}
 		if r.canEdit {
 			r.editButton.Show()
 		} else {
@@ -465,6 +490,7 @@ func (r *sessionListRow) updateActionButtons() {
 		}
 	} else {
 		r.connectButton.Hide()
+		r.copyButton.Hide()
 		r.editButton.Hide()
 		r.deleteButton.Hide()
 	}
@@ -803,6 +829,7 @@ func (a *application) build() {
 				a.editSessionFromList,
 				a.deleteSessionFromList,
 			)
+			item.onCopy = a.copySessionFromList
 			item.onDrag = a.dragSessionRow
 			item.dragCursorActive = func() bool { return a.draggingSession }
 			a.sessionRowItems = append(a.sessionRowItems, item)
@@ -824,6 +851,7 @@ func (a *application) build() {
 				}
 				if row.folder {
 					item.canConnect = false
+					item.canCopy = false
 					item.toggleButton.Show()
 					if row.folderName == "未分组" {
 						item.canEdit = false
@@ -842,6 +870,7 @@ func (a *application) build() {
 				} else {
 					item.toggleButton.Hide()
 					item.canConnect = true
+					item.canCopy = true
 					item.canEdit = true
 					item.canDelete = true
 					item.icon.SetResource(theme.ComputerIcon())
@@ -1343,6 +1372,51 @@ func (a *application) connectSessionFromList(id widget.ListItemID) {
 	a.selected = index
 	a.hideSessionManager()
 	a.connectSession(a.sessions[index], false)
+}
+
+func (a *application) copySessionFromList(id widget.ListItemID) {
+	if id < 0 || id >= len(a.sessionRows) || a.sessionRows[id].folder {
+		return
+	}
+	index, err := a.duplicateSession(a.sessionRows[id].sessionIndex)
+	if err != nil {
+		a.showError(err)
+		return
+	}
+	a.selected = index
+	a.rebuildSessionRows()
+	a.selectRowForSession(index)
+	a.setStatus("会话已复制")
+}
+
+func (a *application) duplicateSession(index int) (int, error) {
+	if index < 0 || index >= len(a.sessions) {
+		return -1, errors.New("会话不存在")
+	}
+	duplicate := a.sessions[index]
+	baseName := duplicate.Name + "（副本）"
+	duplicate.Name = baseName
+	names := make(map[string]bool, len(a.sessions))
+	for _, session := range a.sessions {
+		names[session.Name] = true
+	}
+	for number := 2; names[duplicate.Name]; number++ {
+		duplicate.Name = fmt.Sprintf("%s %d", baseName, number)
+	}
+	duplicate.ID = ""
+	duplicate.LastConnectedAt = 0
+	duplicate = config.Normalize(duplicate)
+	sessions := make([]config.Session, len(a.sessions)+1)
+	copy(sessions, a.sessions[:index+1])
+	sessions[index+1] = duplicate
+	copy(sessions[index+2:], a.sessions[index+1:])
+	if a.store != nil {
+		if err := a.store.Save(sessions); err != nil {
+			return -1, err
+		}
+	}
+	a.sessions = sessions
+	return index + 1, nil
 }
 
 func (a *application) editSessionFromList(id widget.ListItemID) {
@@ -1848,6 +1922,7 @@ func (a *application) closeTab(tabID string) {
 	singleTabDrained:
 		target.outputQueueMu.Lock()
 		target.outputQueue = nil
+		target.outputQueueSpare = nil
 		target.outputFlushScheduled = false
 		target.outputQueueMu.Unlock()
 		target.outputMu.Lock()
@@ -1871,6 +1946,7 @@ func (a *application) closeTab(tabID string) {
 	})
 	target.outputQueueMu.Lock()
 	target.outputQueue = nil
+	target.outputQueueSpare = nil
 	target.outputFlushScheduled = false
 	target.outputQueueMu.Unlock()
 	target.outputMu.Lock()
@@ -2314,6 +2390,7 @@ func (a *application) clearTerminal() {
 	}
 	tab.outputQueueMu.Lock()
 	tab.outputQueue = nil
+	tab.outputQueueSpare = nil
 	tab.outputFlushScheduled = false
 	tab.outputQueueMu.Unlock()
 	tab.outputMu.Lock()
@@ -2361,16 +2438,32 @@ func getTerminalGridStyle(s sshclient.TerminalStyle) *widget.CustomTextGridStyle
 	return style
 }
 
+// A long line must not keep its large cell array after it becomes short again.
+func compactTerminalCells(cells []widget.TextGridCell) []widget.TextGridCell {
+	if cap(cells) > 256 && cap(cells) > 4*len(cells) {
+		if len(cells) == 0 {
+			return nil
+		}
+		compact := make([]widget.TextGridCell, len(cells), len(cells)+64)
+		copy(compact, cells)
+		return compact
+	}
+	// Drop style references in unused cells so evicted RGB styles can be collected.
+	clear(cells[len(cells):cap(cells)])
+	return cells
+}
+
 func updateTerminalGrid(term *interactiveTerminal, chars []rune, styles []sshclient.TerminalStyle, fullScreen bool) {
 	if term == nil {
 		return
 	}
 	followOutput := term.followingOutput()
-	var previousRows []string
+	var previousRows []uint64
 	var previousOffset fyne.Position
 	var rowHeight float32
 	if !fullScreen && !followOutput && term.scrollViewport != nil {
-		previousRows = term.rowTexts()
+		term.previousRowSignatures = term.rowSignatures(term.previousRowSignatures)
+		previousRows = term.previousRowSignatures
 		previousOffset = term.scrollViewport.Offset
 		rowHeight = term.PositionForCursorLocation(1, 0).Y - term.PositionForCursorLocation(0, 0).Y
 	}
@@ -2423,7 +2516,7 @@ func updateTerminalGrid(term *interactiveTerminal, chars []rune, styles []sshcli
 
 	for index, character := range chars {
 		if character == '\n' {
-			term.Rows[row] = widget.TextGridRow{Cells: cells, Style: defaultTerminalGridStyle}
+			term.Rows[row] = widget.TextGridRow{Cells: compactTerminalCells(cells), Style: defaultTerminalGridStyle}
 			row++
 			cells = term.Rows[row].Cells[:0]
 			continue
@@ -2443,12 +2536,13 @@ func updateTerminalGrid(term *interactiveTerminal, chars []rune, styles []sshcli
 			cells = append(cells, widget.TextGridCell{Rune: ' ', Style: style})
 		}
 	}
-	term.Rows[row] = widget.TextGridRow{Cells: cells, Style: defaultTerminalGridStyle}
+	term.Rows[row] = widget.TextGridRow{Cells: compactTerminalCells(cells), Style: defaultTerminalGridStyle}
 
 	if len(previousRows) > 0 {
 		// The render window drops older rows when history reaches its limit.
 		// Compensate for those removed rows to keep the same output in view.
-		removed := removedTerminalRows(previousRows, term.rowTexts())
+		term.currentRowSignatures = term.rowSignatures(term.currentRowSignatures)
+		removed := removedTerminalRows(previousRows, term.currentRowSignatures)
 		previousOffset.Y = fyne.Max(0, previousOffset.Y-float32(removed)*rowHeight)
 		term.scrollViewport.ScrollToOffset(previousOffset)
 	}
@@ -2752,12 +2846,17 @@ func (a *application) flushTabOutputQueue(tab *terminalTab) {
 		return
 	}
 	data := tab.outputQueue
-	tab.outputQueue = nil
+	tab.outputQueue = tab.outputQueueSpare[:0]
+	tab.outputQueueSpare = nil
 	tab.outputQueueMu.Unlock()
 
 	a.appendTabOutputBytes(tab, data)
 
 	tab.outputQueueMu.Lock()
+	// Reuse ordinary batches; discard unusually large bursts after processing.
+	if cap(data) <= 64*1024 && tab.terminal != nil {
+		tab.outputQueueSpare = data[:0]
+	}
 	if len(tab.outputQueue) > 0 {
 		tab.outputQueueMu.Unlock()
 		time.AfterFunc(terminalOutputFlushDelay, func() {

@@ -16,15 +16,17 @@ import (
 // TextGrid while retaining its scrolling and rendering behaviour.
 type interactiveTerminal struct {
 	widget.TextGrid
-	scrollViewport  *container.Scroll
-	clipboardSource func() fyne.Clipboard
-	onInput         func([]byte)
-	onResize        func(fyne.Size)
-	onEscape        func() bool
-	selectionAnchor terminalPoint
-	selectionEnd    terminalPoint
-	selecting       bool
-	selectionStyles map[terminalPoint]widget.TextGridStyle
+	previousRowSignatures []uint64
+	currentRowSignatures  []uint64
+	scrollViewport        *container.Scroll
+	clipboardSource       func() fyne.Clipboard
+	onInput               func([]byte)
+	onResize              func(fyne.Size)
+	onEscape              func() bool
+	selectionAnchor       terminalPoint
+	selectionEnd          terminalPoint
+	selecting             bool
+	selectionStyles       map[terminalPoint]widget.TextGridStyle
 }
 
 func newInteractiveTerminal(onInput func([]byte)) *interactiveTerminal {
@@ -411,7 +413,7 @@ func (t *interactiveTerminal) rowTexts() []string {
 	return rows
 }
 
-func removedTerminalRows(previous, current []string) int {
+func removedTerminalRows[T comparable](previous, current []T) int {
 	if len(current) == 0 {
 		return len(previous)
 	}
@@ -447,4 +449,22 @@ func (t *interactiveTerminal) refreshVisibleRows() {
 		scroll.OnScrolled(scroll.Offset)
 	}
 	scroll.Content.Refresh()
+}
+
+// Snapshot rows without allocating a string and builder buffers for every row.
+func (t *interactiveTerminal) rowSignatures(storage []uint64) []uint64 {
+	if cap(storage) < len(t.Rows) {
+		storage = make([]uint64, len(t.Rows))
+	} else {
+		storage = storage[:len(t.Rows)]
+	}
+	for i, row := range t.Rows {
+		hash := uint64(14695981039346656037)
+		for _, cell := range row.Cells {
+			hash ^= uint64(uint32(cell.Rune))
+			hash *= 1099511628211
+		}
+		storage[i] = hash
+	}
+	return storage
 }
