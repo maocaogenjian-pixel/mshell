@@ -2424,6 +2424,19 @@ func getTerminalGridStyle(s sshclient.TerminalStyle) *widget.CustomTextGridStyle
 	} else if s.Foreground > 0 {
 		foreground = terminalANSIColor(s.Foreground)
 	}
+	// Display common directory blues in the user's chosen cyan, including
+	// the saturated xterm/RGB blue emitted by remote LS_COLORS configurations.
+	if !s.ForegroundTrueColor {
+		switch s.Foreground {
+		case 5, 13, 22, 28, 34:
+			foreground = terminalDirectoryColor
+		}
+	} else {
+		switch s.ForegroundRGB {
+		case 0x0000ff, 0x005fff, 0x0060ff, 0x0061ff, 0x0087ff:
+			foreground = terminalDirectoryColor
+		}
+	}
 	if s.BackgroundTrueColor {
 		background = terminalRGBColor(s.BackgroundRGB)
 	} else if s.Background > 0 {

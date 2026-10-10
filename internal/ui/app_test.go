@@ -735,7 +735,7 @@ func TestExtendedTerminalColorsReachGrid(t *testing.T) {
 	buffer.Process([]byte("\x1b[38;5;33mdir\x1b[0m \x1b[38;2;12;34;56;48;5;196mlink\x1b[0m plain"))
 	updateTerminalGrid(terminal, buffer.CharactersSlice(), buffer.StylesSlice(), true)
 	first := terminal.Rows[0].Cells[0].Style
-	if got := first.TextColor(); got != (color.NRGBA{R: 0, G: 135, B: 255, A: 255}) {
+	if got := first.TextColor(); got != terminalDirectoryColor {
 		t.Fatalf("directory color=%v", got)
 	}
 	link := terminal.Rows[0].Cells[4].Style

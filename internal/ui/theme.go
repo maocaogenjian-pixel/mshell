@@ -16,6 +16,7 @@ var (
 	statusErrorColor        = color.NRGBA{R: 239, G: 68, B: 68, A: 255}
 	terminalBackgroundColor = color.NRGBA{R: 43, G: 47, B: 54, A: 255}
 	terminalForegroundColor = color.NRGBA{R: 226, G: 232, B: 240, A: 255}
+	terminalDirectoryColor  = color.NRGBA{R: 53, G: 187, B: 199, A: 255}
 	terminalCursorColor     = color.NRGBA{R: 96, G: 165, B: 250, A: 255}
 	terminalCursorHidden    = color.NRGBA{R: 96, G: 165, B: 250, A: 0}
 	terminalANSIColors      = [...]color.Color{
