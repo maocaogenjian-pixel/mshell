@@ -10,23 +10,29 @@ import (
 	"fyne.io/fyne/v2/driver/desktop"
 	"fyne.io/fyne/v2/widget"
 	"github.com/mattn/go-runewidth"
+	"mshell/internal/sshclient"
 )
 
 // interactiveTerminal adds keyboard focus and terminal key translation to
 // TextGrid while retaining its scrolling and rendering behaviour.
 type interactiveTerminal struct {
 	widget.TextGrid
-	previousRowSignatures []uint64
-	currentRowSignatures  []uint64
-	scrollViewport        *container.Scroll
-	clipboardSource       func() fyne.Clipboard
-	onInput               func([]byte)
-	onResize              func(fyne.Size)
-	onEscape              func() bool
-	selectionAnchor       terminalPoint
-	selectionEnd          terminalPoint
-	selecting             bool
-	selectionStyles       map[terminalPoint]widget.TextGridStyle
+	previousRowSignatures   []uint64
+	currentRowSignatures    []uint64
+	renderCharacters        []rune
+	renderStyles            []sshclient.TerminalStyle
+	renderFullScreen        bool
+	displayRowStarts        []terminalPoint
+	cursorRow, cursorColumn int
+	scrollViewport          *container.Scroll
+	clipboardSource         func() fyne.Clipboard
+	onInput                 func([]byte)
+	onResize                func(fyne.Size)
+	onEscape                func() bool
+	selectionAnchor         terminalPoint
+	selectionEnd            terminalPoint
+	selecting               bool
+	selectionStyles         map[terminalPoint]widget.TextGridStyle
 }
 
 func newInteractiveTerminal(onInput func([]byte)) *interactiveTerminal {
@@ -44,7 +50,11 @@ func (t *interactiveTerminal) FocusGained() {}
 func (t *interactiveTerminal) FocusLost() {}
 
 func (t *interactiveTerminal) Resize(size fyne.Size) {
+	previousSize := t.Size()
 	t.TextGrid.Resize(size)
+	if previousSize.Width != size.Width && t.renderCharacters != nil {
+		updateTerminalGrid(t, t.renderCharacters, t.renderStyles, t.renderFullScreen)
+	}
 	if t.onResize != nil {
 		t.onResize(size)
 	}
@@ -299,7 +309,7 @@ func (t *interactiveTerminal) selectedText() string {
 			}
 			col += width
 		}
-		if row < end.row {
+		if row < end.row && (row+1 >= len(t.displayRowStarts) || t.displayRowStarts[row+1].column == 0) {
 			result.WriteByte('\n')
 		}
 	}
@@ -371,7 +381,7 @@ func (t *interactiveTerminal) TappedSecondary(event *fyne.PointEvent) {
 
 func (t *interactiveTerminal) SetText(text string) {
 	t.clearSelection()
-	t.TextGrid.SetText(text)
+	updateTerminalGrid(t, []rune(text), nil, false)
 }
 
 // Keep a reference to the grid's public scroll container so output can follow

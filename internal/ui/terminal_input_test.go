@@ -139,6 +139,7 @@ func TestTerminalCopyShortcutDoesNotSendInterrupt(t *testing.T) {
 	terminal := newInteractiveTerminal(func(data []byte) { received = append(received, data...) })
 	window := test.NewWindow(terminal)
 	defer window.Close()
+	window.Resize(fyne.NewSize(300, 150))
 	clipboard := test.NewClipboard()
 	terminal.clipboardSource = func() fyne.Clipboard { return clipboard }
 	terminal.SetText("output")

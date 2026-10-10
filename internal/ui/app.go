@@ -1761,6 +1761,7 @@ func (a *application) createTab(title string, kind string, session config.Sessio
 	})
 	tab.terminal.onResize = func(size fyne.Size) {
 		a.scheduleTerminalResize(tab, size)
+		a.updateTabTerminalCursorAt(tab, tab.terminal.cursorRow, tab.terminal.cursorColumn)
 	}
 	tab.terminal.onEscape = func() bool {
 		if !a.terminalOnly {
@@ -1802,7 +1803,7 @@ func (a *application) createTab(title string, kind string, session config.Sessio
 }
 
 func terminalDimensions(size fyne.Size) (rows, columns int) {
-	cell := fyne.MeasureText("M", theme.Size(theme.SizeNameText), fyne.TextStyle{Monospace: true})
+	cell := terminalCellSize()
 	if cell.Width <= 0 || cell.Height <= 0 {
 		return 30, 100
 	}
@@ -2490,6 +2491,16 @@ func updateTerminalGrid(term *interactiveTerminal, chars []rune, styles []sshcli
 		return
 	}
 	followOutput := term.followingOutput()
+	selected := term.selectedText()
+	// Keep the logical output intact so changing the viewport can reflow it.
+	term.renderCharacters = append(term.renderCharacters[:0], chars...)
+	term.renderStyles = append(term.renderStyles[:0], styles...)
+	term.renderFullScreen = fullScreen
+	columns := 0
+	if !fullScreen {
+		columns = terminalWrapColumns(term.Size())
+	}
+	chars, styles, term.displayRowStarts = wrapTerminalOutput(term.renderCharacters, term.renderStyles, columns)
 	var previousRows []uint64
 	var previousOffset fyne.Position
 	var rowHeight float32
@@ -2499,7 +2510,6 @@ func updateTerminalGrid(term *interactiveTerminal, chars []rune, styles []sshcli
 		previousOffset = term.scrollViewport.Offset
 		rowHeight = term.PositionForCursorLocation(1, 0).Y - term.PositionForCursorLocation(0, 0).Y
 	}
-	selected := term.selectedText()
 	term.restoreSelectionStyles()
 	defer func() {
 		if selected != "" {
@@ -2716,6 +2726,8 @@ func (a *application) updateTabTerminalCursorAt(tab *terminalTab, row, column in
 	if tab == nil || tab.terminalCursor == nil || tab.terminalViewport == nil {
 		return
 	}
+	tab.terminal.cursorRow, tab.terminal.cursorColumn = row, column
+	row, column = tab.terminal.displayCursor(row, column)
 	textSize := fyne.MeasureText("M", theme.Size(theme.SizeNameText), fyne.TextStyle{Monospace: true})
 	padding := theme.Size(theme.SizeNamePadding)
 	availableHeight := tab.terminalViewport.Size().Height - padding*2
