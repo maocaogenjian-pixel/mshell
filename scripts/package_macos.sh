@@ -43,6 +43,7 @@ rm -rf "$ICONSET" "$DIST_DIR/icon.png"
 echo "==> 3. 编译二进制可执行程序..."
 CGO_ENABLED=1 go build -ldflags "-s -w" -o "$MACOS_DIR/mshell" ./cmd/mshell
 chmod +x "$MACOS_DIR/mshell"
+bash "$PROJECT_ROOT/scripts/bundle_zmodem.sh" "$MACOS_DIR" "$RESOURCES_DIR"
 
 echo "==> 4. 生成 Info.plist 和 PkgInfo..."
 cat <<EOF > "$CONTENTS_DIR/Info.plist"

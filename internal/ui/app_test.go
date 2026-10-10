@@ -847,7 +847,7 @@ func TestSessionCopyButtonDuplicatesInSameFolder(t *testing.T) {
 	}
 	a.list.UpdateItem(1, item)
 	item.MouseIn(nil)
-	if !item.copyButton.Visible() || item.copyButton.Text != "复制" {
+	if !item.copyButton.Visible() || item.copyButton.Text != "" {
 		t.Fatal("session copy button is missing")
 	}
 	test.Tap(item.copyButton)

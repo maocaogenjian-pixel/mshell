@@ -47,11 +47,12 @@ func (e *HostKeyMismatchError) Error() string {
 }
 
 type Client struct {
-	conn    *ssh.Client
-	session *ssh.Session
-	stdin   io.WriteCloser
-	mu      sync.Mutex
-	closed  bool
+	conn     *ssh.Client
+	session  *ssh.Session
+	stdin    io.WriteCloser
+	mu       sync.Mutex
+	closed   bool
+	transfer *transferBridge
 }
 
 func Connect(ctx context.Context, options Options, output io.Writer) (*Client, error) {
@@ -97,8 +98,6 @@ func Connect(ctx context.Context, options Options, output io.Writer) (*Client, e
 		sshConn.Close()
 		return nil, fmt.Errorf("创建标准输入失败: %w", err)
 	}
-	session.Stdout = output
-	session.Stderr = output
 	modes := ssh.TerminalModes{
 		ssh.ECHO:          1,
 		ssh.TTY_OP_ISPEED: 14400,
@@ -109,12 +108,16 @@ func Connect(ctx context.Context, options Options, output io.Writer) (*Client, e
 		sshConn.Close()
 		return nil, fmt.Errorf("申请远程终端失败: %w", err)
 	}
+	bridge := newTransferBridge(output, stdin, options.Columns)
+	session.Stdout = bridge.serverOutput
+	session.Stderr = bridge.serverOutput
 	if err := session.Shell(); err != nil {
+		bridge.Close()
 		session.Close()
 		sshConn.Close()
 		return nil, fmt.Errorf("启动远程 Shell 失败: %w", err)
 	}
-	return &Client{conn: sshConn, session: session, stdin: stdin}, nil
+	return &Client{conn: sshConn, session: session, stdin: bridge.clientInput, transfer: bridge}, nil
 }
 
 func authMethods(options Options) ([]ssh.AuthMethod, error) {
@@ -155,11 +158,13 @@ func verifyHostKey(address, expected string) ssh.HostKeyCallback {
 
 func (c *Client) Write(data []byte) error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.closed {
+		c.mu.Unlock()
 		return errors.New("SSH 会话已断开")
 	}
-	_, err := c.stdin.Write(data)
+	stdin := c.stdin
+	c.mu.Unlock()
+	_, err := stdin.Write(data)
 	return err
 }
 
@@ -172,7 +177,13 @@ func (c *Client) Resize(rows, columns int) error {
 	return c.session.WindowChange(rows, columns)
 }
 
-func (c *Client) Wait() error { return c.session.Wait() }
+func (c *Client) Wait() error {
+	err := c.session.Wait()
+	if c.transfer != nil {
+		c.transfer.Close()
+	}
+	return err
+}
 
 func (c *Client) Close() error {
 	c.mu.Lock()
@@ -181,6 +192,9 @@ func (c *Client) Close() error {
 		return nil
 	}
 	c.closed = true
+	if c.transfer != nil {
+		c.transfer.Close()
+	}
 	_ = c.stdin.Close()
 	_ = c.session.Close()
 	return c.conn.Close()

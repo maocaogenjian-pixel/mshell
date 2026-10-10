@@ -9,6 +9,7 @@ MShell 是一个用 Go 编写的轻量桌面 SSH 客户端，目标是逐步实�
 - 密码认证、OpenSSH 私钥认证（包括带密码的私钥）
 - 首次连接时显示并确认服务器 SHA-256 指纹，后续连接检测指纹变化
 - 交互式远程 Shell、命令发送、连接状态与主动断开
+- SSH 终端支持 ZMODEM 文件传输：远程 `sz 文件名` 选择本地保存目录，远程 `rz` 选择本地文件上传；支持取消和传输进度
 - 终端支持 ANSI 基本色、256 色和 RGB 真彩色的文字与背景显示
 - 终端输出支持鼠标拖拽选取，通过 ⌘C / Ctrl+C 或右键菜单复制；未选中文字时 Ctrl+C 中断命令
 - 连接 SSH 时自动切换到远程终端，断开后返回本机终端
@@ -18,7 +19,7 @@ MShell 是一个用 Go 编写的轻量桌面 SSH 客户端，目标是逐步实�
 
 ## 运行
 
-需要 Go 1.24（项目也通常可在较新的 Go 版本上运行）和 Fyne 所需的桌面编译环境。
+需要 Go 1.25（项目也通常可在较新的 Go 版本上运行）和 Fyne 所需的桌面编译环境。
 
 ```bash
 go mod download
@@ -45,6 +46,7 @@ go build -o bin/mshell ./cmd/mshell
 项目内已内置原生自动化打包脚本，可自动提取高清应用图标并打包：
 
 ```bash
+brew install lrzsz
 chmod +x ./scripts/package_macos.sh
 ./scripts/package_macos.sh
 ```
@@ -81,3 +83,11 @@ fyne-cross linux -arch=amd64 ./cmd/mshell
 2. 增加多标签页、会话分组与自动重连。
 3. 增加 SFTP 文件管理器、端口转发和代理跳板机。
 4. 使用系统钥匙串安全保存密码。
+
+## sz / rz 文件传输
+
+在 SSH 会话里运行 `sz 文件名`，选择本地保存目录进行下载；运行 `rz`，选择本地文件进行上传。可以选择多个文件；在选择窗口取消，或传输时按 Ctrl+C，可中止传输。下载遇到同名文件时，本地工具会重命名接收文件，避免覆盖。
+
+服务器需要安装 `lrzsz`。macOS 应用包包含本地 `sz` / `rz` 工具；从源码运行时本机也需安装 `lrzsz`（macOS：`brew install lrzsz`；Linux：通过系统包管理器安装）。Linux 的文件选择窗口还需要 Zenity。Windows 的 sz/rz 依赖配置尚未验证。
+
+协议接入使用 [trzsz-go](https://github.com/trzsz/trzsz-go)，本地协议工具使用 [lrzsz](https://github.com/UweOhse/lrzsz)。应用包附带 lrzsz 的 COPYING 文件。

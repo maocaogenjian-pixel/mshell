@@ -94,6 +94,7 @@ type application struct {
 	quickCommandsDialog *widget.PopUp
 	terminalCard        *widget.Card
 	fullScreenBtn       *widget.Button
+	downloadDirBtn      *widget.Button
 	terminalOnly        bool
 	cursorBlinkStop     chan struct{}
 	cursorBlinkPulse    chan struct{}
@@ -259,7 +260,6 @@ func newSessionListRow(onSelect, onConnect, onEdit, onDelete func(widget.ListIte
 			row.onCopy(row.id)
 		}
 	}, row)
-	row.copyButton.Text = "复制"
 	row.copyButton.Hide()
 	row.deleteButton = newRowActionButton(theme.DeleteIcon(), func() {
 		if row.onDelete != nil {
@@ -360,7 +360,7 @@ func (r *sessionListRowRenderer) Layout(size fyne.Size) {
 		actionsWidth = actionSize*float32(maxButtons) + actionGap*float32(maxButtons-1)
 	}
 	if r.row.canCopy {
-		actionsWidth += 60 + actionGap
+		actionsWidth += actionSize + actionGap
 	}
 	x := size.Width - 4
 	buttons := []fyne.CanvasObject{r.deleteButton, r.editButton, r.copyButton, r.connectButton}
@@ -369,9 +369,6 @@ func (r *sessionListRowRenderer) Layout(size fyne.Size) {
 			continue
 		}
 		width := actionSize
-		if button == r.copyButton {
-			width = 60
-		}
 		x -= width
 		button.Resize(fyne.NewSize(width, actionSize))
 		button.Move(fyne.NewPos(x, (size.Height-actionSize)/2))
@@ -736,6 +733,7 @@ func startMemoryScavenger() {
 }
 
 func Run() {
+	sshclient.PrepareTransferTools()
 	debug.SetGCPercent(50)
 	startMemoryScavenger()
 	store, err := config.DefaultStore()
@@ -941,11 +939,14 @@ func (a *application) build() {
 	a.managerBtn.Importance = widget.LowImportance
 	a.recentBtn = widget.NewButtonWithIcon("", quickConnectIcon, a.toggleRecentConnections)
 	a.recentBtn.Importance = widget.LowImportance
+	a.downloadDirBtn = widget.NewButtonWithIcon("", theme.DownloadIcon(), a.openDownloadDirectory)
+	a.downloadDirBtn.Importance = widget.LowImportance
 
 	a.tabBarBox = container.NewHBox()
 	tabScroll := container.NewHScroll(a.tabBarBox)
 	terminalTools := container.NewHBox(a.managerBtn, a.recentBtn)
-	terminalHeader := container.NewBorder(nil, nil, container.NewCenter(terminalTools), container.NewCenter(a.fullScreenBtn), tabScroll)
+	terminalActions := container.NewHBox(a.downloadDirBtn, a.fullScreenBtn)
+	terminalHeader := container.NewBorder(nil, nil, container.NewCenter(terminalTools), container.NewCenter(terminalActions), tabScroll)
 
 	a.terminalContainer = container.NewStack()
 	quickCommandsPanel := container.NewPadded(quickCommandsBar)
@@ -1074,6 +1075,24 @@ func (a *application) openConfigDirectory() {
 		a.showError(fmt.Errorf("创建配置目录失败：%w", err))
 		return
 	}
+	a.openDirectory(directory, "配置目录")
+}
+
+func (a *application) openDownloadDirectory() {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		a.showError(fmt.Errorf("获取下载目录失败：%w", err))
+		return
+	}
+	directory := filepath.Join(home, "Downloads")
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		a.showError(fmt.Errorf("创建下载目录失败：%w", err))
+		return
+	}
+	a.openDirectory(directory, "下载目录")
+}
+
+func (a *application) openDirectory(directory, label string) {
 	var command *exec.Cmd
 	switch runtime.GOOS {
 	case "darwin":
@@ -1084,7 +1103,7 @@ func (a *application) openConfigDirectory() {
 		command = exec.Command("xdg-open", directory)
 	}
 	if err := command.Start(); err != nil {
-		a.showError(fmt.Errorf("打开配置目录失败：%w", err))
+		a.showError(fmt.Errorf("打开%s失败：%w", label, err))
 		return
 	}
 	go func() { _ = command.Wait() }()
