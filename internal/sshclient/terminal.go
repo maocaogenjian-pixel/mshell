@@ -13,10 +13,16 @@ import (
 var ansiSequence = regexp.MustCompile(`\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\)|\([0-2A-Z]|[=>]|c|[@-_])`)
 
 // TerminalStyle contains the common SGR attributes supported by the UI.
-// Foreground is 0 for default, 1-8 for ANSI colors and 9-16 for bright colors.
+// Palette indices use 0 for default and 1-256 for xterm colors.
+// RGB flags distinguish true black from the default foreground/background.
 type TerminalStyle struct {
-	Foreground uint8
-	Bold       bool
+	Foreground          uint16
+	Background          uint16
+	ForegroundRGB       uint32
+	BackgroundRGB       uint32
+	ForegroundTrueColor bool
+	BackgroundTrueColor bool
+	Bold                bool
 }
 
 // TerminalBuffer applies terminal control output across multiple chunks.
@@ -476,9 +482,69 @@ func (b *TerminalBuffer) applySGR(parameters string) {
 	if parameters == "" {
 		parameters = "0"
 	}
+	var tokens []string
 	for _, parameter := range strings.Split(parameters, ";") {
-		code, err := strconv.Atoi(parameter)
+		parts := strings.Split(parameter, ":")
+		// Colon-form RGB can include an empty/default color-space identifier.
+		if len(parts) == 6 && parts[1] == "2" {
+			parts = append(parts[:2], parts[3:]...)
+		}
+		tokens = append(tokens, parts...)
+	}
+	for i := 0; i < len(tokens); i++ {
+		code, err := strconv.Atoi(tokens[i])
+		if tokens[i] == "" {
+			code = 0
+			err = nil
+		}
 		if err != nil {
+			continue
+		}
+		if code == 38 || code == 48 {
+			if i+1 >= len(tokens) {
+				break
+			}
+			mode, _ := strconv.Atoi(tokens[i+1])
+			count := 0
+			if mode == 5 {
+				count = 1
+			} else if mode == 2 {
+				count = 3
+			} else {
+				break
+			}
+			if i+1+count >= len(tokens) {
+				break
+			}
+			values := make([]int, count)
+			valid := true
+			for j := range values {
+				value, parseErr := strconv.Atoi(tokens[i+2+j])
+				values[j] = value
+				if parseErr != nil || value < 0 || value > 255 {
+					valid = false
+				}
+			}
+			i += 1 + count
+			if !valid {
+				continue
+			}
+			var palette uint16
+			var rgb uint32
+			if mode == 5 {
+				palette = uint16(values[0] + 1)
+			} else {
+				rgb = uint32(values[0])<<16 | uint32(values[1])<<8 | uint32(values[2])
+			}
+			if code == 38 {
+				b.CurrentStyle.Foreground = palette
+				b.CurrentStyle.ForegroundRGB = rgb
+				b.CurrentStyle.ForegroundTrueColor = mode == 2
+			} else {
+				b.CurrentStyle.Background = palette
+				b.CurrentStyle.BackgroundRGB = rgb
+				b.CurrentStyle.BackgroundTrueColor = mode == 2
+			}
 			continue
 		}
 		switch {
@@ -490,10 +556,28 @@ func (b *TerminalBuffer) applySGR(parameters string) {
 			b.CurrentStyle.Bold = false
 		case code == 39:
 			b.CurrentStyle.Foreground = 0
-		case code >= 30 && code <= 37:
-			b.CurrentStyle.Foreground = uint8(code - 29)
-		case code >= 90 && code <= 97:
-			b.CurrentStyle.Foreground = uint8(code - 81)
+			b.CurrentStyle.ForegroundRGB = 0
+			b.CurrentStyle.ForegroundTrueColor = false
+		case code == 49:
+			b.CurrentStyle.Background = 0
+			b.CurrentStyle.BackgroundRGB = 0
+			b.CurrentStyle.BackgroundTrueColor = false
+		case code >= 30 && code <= 37 || code >= 90 && code <= 97:
+			index := code - 29
+			if code >= 90 {
+				index = code - 81
+			}
+			b.CurrentStyle.Foreground = uint16(index)
+			b.CurrentStyle.ForegroundRGB = 0
+			b.CurrentStyle.ForegroundTrueColor = false
+		case code >= 40 && code <= 47 || code >= 100 && code <= 107:
+			index := code - 39
+			if code >= 100 {
+				index = code - 91
+			}
+			b.CurrentStyle.Background = uint16(index)
+			b.CurrentStyle.BackgroundRGB = 0
+			b.CurrentStyle.BackgroundTrueColor = false
 		}
 	}
 }

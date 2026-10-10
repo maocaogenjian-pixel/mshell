@@ -39,11 +39,25 @@ var (
 	}
 )
 
-func terminalANSIColor(index uint8) color.Color {
+func terminalANSIColor(index uint16) color.Color {
 	if int(index) < len(terminalANSIColors) {
 		return terminalANSIColors[index]
 	}
-	return terminalForegroundColor
+	if index > 256 {
+		return terminalForegroundColor
+	}
+	value := int(index) - 1
+	if value >= 232 {
+		shade := uint8(8 + (value-232)*10)
+		return color.NRGBA{R: shade, G: shade, B: shade, A: 255}
+	}
+	cube := value - 16
+	levels := [...]uint8{0, 95, 135, 175, 215, 255}
+	return color.NRGBA{R: levels[cube/36], G: levels[cube/6%6], B: levels[cube%6], A: 255}
+}
+
+func terminalRGBColor(value uint32) color.Color {
+	return color.NRGBA{R: uint8(value >> 16), G: uint8(value >> 8), B: uint8(value), A: 255}
 }
 
 // Fyne's Select uses an input background but does not draw the input-border

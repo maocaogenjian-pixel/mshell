@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"image/color"
 	"image/png"
 	"os"
 	"path/filepath"
@@ -722,5 +723,31 @@ func TestDisconnectedSSHInputIsNotQueued(t *testing.T) {
 	a.sendTerminalInput([]byte("\r"))
 	if got := len(tab.inputQueue); got != 0 {
 		t.Fatalf("reconnect Enter queue length = %d, want 0", got)
+	}
+}
+
+func TestExtendedTerminalColorsReachGrid(t *testing.T) {
+	app := test.NewApp()
+	defer app.Quit()
+	terminal := newInteractiveTerminal(nil)
+	var buffer sshclient.TerminalBuffer
+	buffer.Process([]byte("\x1b[38;5;33mdir\x1b[0m \x1b[38;2;12;34;56;48;5;196mlink\x1b[0m plain"))
+	updateTerminalGrid(terminal, buffer.CharactersSlice(), buffer.StylesSlice(), true)
+	first := terminal.Rows[0].Cells[0].Style
+	if got := first.TextColor(); got != (color.NRGBA{R: 0, G: 135, B: 255, A: 255}) {
+		t.Fatalf("directory color=%v", got)
+	}
+	link := terminal.Rows[0].Cells[4].Style
+	if got := link.TextColor(); got != (color.NRGBA{R: 12, G: 34, B: 56, A: 255}) {
+		t.Fatalf("link color=%v", got)
+	}
+	if got := link.BackgroundColor(); got != (color.NRGBA{R: 255, G: 0, B: 0, A: 255}) {
+		t.Fatalf("background=%v", got)
+	}
+	if terminal.Rows[0].Cells[9].Style != nil {
+		t.Fatal("color reset did not restore default text")
+	}
+	if got := terminalANSIColor(256); got != (color.NRGBA{R: 238, G: 238, B: 238, A: 255}) {
+		t.Fatalf("grayscale color=%v", got)
 	}
 }

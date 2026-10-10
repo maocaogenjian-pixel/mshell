@@ -1,10 +1,15 @@
 package ui
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/driver/desktop"
+	"fyne.io/fyne/v2/test"
+	"mshell/internal/sshclient"
 )
 
 func TestInteractiveTerminalSendsKeys(t *testing.T) {
@@ -64,5 +69,209 @@ func TestModifiedKeySequences(t *testing.T) {
 				t.Fatalf("sequence = %q, want %q", got, test.want)
 			}
 		})
+	}
+}
+
+func TestTerminalDragSelectAndCopy(t *testing.T) {
+	app := test.NewApp()
+	defer app.Quit()
+	terminal := newInteractiveTerminal(nil)
+	window := test.NewWindow(terminal)
+	defer window.Close()
+	window.Resize(fyne.NewSize(400, 200))
+	updateTerminalGrid(terminal, []rune("hello 中文\nnext line"), nil, true)
+	point := func(row, col int) fyne.Position {
+		return terminal.PositionForCursorLocation(row, col).Add(fyne.NewPos(1, 1))
+	}
+	terminal.MouseDown(&desktop.MouseEvent{PointEvent: fyne.PointEvent{Position: point(0, 6)}, Button: desktop.MouseButtonPrimary})
+	terminal.Dragged(&fyne.DragEvent{PointEvent: fyne.PointEvent{Position: point(1, 4)}})
+	terminal.DragEnd()
+	if got := terminal.selectedText(); got != "中文\nnext" {
+		t.Fatalf("selection = %q", got)
+	}
+	clipboard := test.NewClipboard()
+	terminal.TypedShortcut(&fyne.ShortcutCopy{Clipboard: clipboard})
+	if got := clipboard.Content(); got != "中文\nnext" {
+		t.Fatalf("clipboard = %q", got)
+	}
+	if len(terminal.selectionStyles) == 0 {
+		t.Fatal("selection has no highlight")
+	}
+	// Reverse dragging must select the same text.
+	terminal.MouseDown(&desktop.MouseEvent{PointEvent: fyne.PointEvent{Position: point(1, 4)}, Button: desktop.MouseButtonPrimary})
+	terminal.Dragged(&fyne.DragEvent{PointEvent: fyne.PointEvent{Position: point(0, 6)}})
+	terminal.DragEnd()
+	if got := terminal.selectedText(); got != "中文\nnext" {
+		t.Fatalf("reverse selection = %q", got)
+	}
+}
+
+func TestTerminalSelectionPreservesStylesAndSurvivesAppend(t *testing.T) {
+	app := test.NewApp()
+	defer app.Quit()
+	terminal := newInteractiveTerminal(nil)
+	styles := []sshclient.TerminalStyle{{Foreground: 2, Bold: true}}
+	updateTerminalGrid(terminal, []rune("red"), styles, true)
+	original := terminal.Rows[0].Cells[0].Style
+	terminal.selectionAnchor = terminalPoint{0, 0}
+	terminal.selectionEnd = terminalPoint{0, 3}
+	terminal.highlightSelection()
+	updateTerminalGrid(terminal, []rune("red\nmore"), styles, true)
+	if got := terminal.selectedText(); got != "red" {
+		t.Fatalf("selection after output = %q", got)
+	}
+	terminal.clearSelection()
+	if terminal.Rows[0].Cells[0].Style != original {
+		t.Fatal("ANSI style was not restored")
+	}
+	terminal.selectionEnd = terminalPoint{0, 3}
+	terminal.highlightSelection()
+	updateTerminalGrid(terminal, []rune("new"), nil, true)
+	if terminal.selectedText() != "" {
+		t.Fatal("changed output retained stale selection")
+	}
+}
+
+func TestTerminalCopyShortcutDoesNotSendInterrupt(t *testing.T) {
+	app := test.NewApp()
+	defer app.Quit()
+	var received []byte
+	terminal := newInteractiveTerminal(func(data []byte) { received = append(received, data...) })
+	window := test.NewWindow(terminal)
+	defer window.Close()
+	clipboard := test.NewClipboard()
+	terminal.clipboardSource = func() fyne.Clipboard { return clipboard }
+	terminal.SetText("output")
+	terminal.selectionEnd = terminalPoint{0, 6}
+	terminal.highlightSelection()
+	terminal.TypedShortcut(&desktop.CustomShortcut{KeyName: fyne.KeyC, Modifier: fyne.KeyModifierControl})
+	if len(received) != 0 {
+		t.Fatalf("copy sent input: %q", received)
+	}
+	if clipboard.Content() != "output" {
+		t.Fatal("Ctrl+C did not copy")
+	}
+	terminal.clearSelection()
+	terminal.TypedShortcut(&desktop.CustomShortcut{KeyName: fyne.KeyC, Modifier: fyne.KeyModifierControl})
+	if string(received) != "\x03" {
+		t.Fatalf("Ctrl+C without selection = %q", received)
+	}
+}
+
+func TestTerminalOutputKeepsScrolledViewport(t *testing.T) {
+	app := test.NewApp()
+	defer app.Quit()
+	terminal := newInteractiveTerminal(nil)
+	window := test.NewWindow(terminal)
+	defer window.Close()
+	window.Resize(fyne.NewSize(300, 150))
+	text := strings.Repeat("a long output line that extends beyond the viewport width\n", 40)
+	updateTerminalGrid(terminal, []rune(text), nil, false)
+	scroll := terminal.scrollViewport
+	if scroll == nil {
+		t.Fatal("terminal scroll container was not captured")
+	}
+	if !terminal.followingOutput() {
+		t.Fatalf("initial output did not follow bottom: offset=%v viewport=%v content=%v min=%v terminal=%v", scroll.Offset, scroll.Size(), scroll.Content.Size(), scroll.Content.MinSize(), terminal.Size())
+	}
+	scroll.ScrollToOffset(fyne.NewPos(20, 100))
+	before := scroll.Offset
+	for i := 0; i < 5; i++ {
+		text += "new output\n"
+		updateTerminalGrid(terminal, []rune(text), nil, false)
+		if scroll.Offset != before {
+			t.Fatalf("output moved viewport from %v to %v", before, scroll.Offset)
+		}
+	}
+	scroll.ScrollToBottom()
+	if !terminal.followingOutput() {
+		t.Fatal("scrolling to bottom did not resume following")
+	}
+	oldBottom := scroll.Offset.Y
+	text += "latest output\n"
+	updateTerminalGrid(terminal, []rune(text), nil, false)
+	if scroll.Offset.Y <= oldBottom || !terminal.followingOutput() {
+		t.Fatal("new output did not follow bottom")
+	}
+	if scroll.Offset.X != before.X {
+		t.Fatal("following output moved horizontal position")
+	}
+	// A mouse press pauses following before a selection range exists.
+	terminal.selecting = true
+	before = scroll.Offset
+	updateTerminalGrid(terminal, []rune(text+"during selection\n"), nil, false)
+	if !terminal.selecting {
+		t.Fatal("output cancelled mouse selection")
+	}
+	if scroll.Offset != before {
+		t.Fatal("output moved viewport while starting selection")
+	}
+}
+
+func TestTerminalViewportStaysOnSameLineWhenHistoryIsTrimmed(t *testing.T) {
+	app := test.NewApp()
+	defer app.Quit()
+	terminal := newInteractiveTerminal(nil)
+	window := test.NewWindow(terminal)
+	defer window.Close()
+	window.Resize(fyne.NewSize(300, 150))
+	lines := make([]string, 40)
+	for i := range lines {
+		lines[i] = fmt.Sprintf("line %d", i)
+	}
+	updateTerminalGrid(terminal, []rune(strings.Join(lines, "\n")), nil, false)
+	height := terminal.PositionForCursorLocation(1, 0).Y - terminal.PositionForCursorLocation(0, 0).Y
+	scroll := terminal.scrollViewport
+	scroll.ScrollToOffset(fyne.NewPos(0, height*10))
+	lines = append(lines[3:], "line 40", "line 41", "line 42")
+	updateTerminalGrid(terminal, []rune(strings.Join(lines, "\n")), nil, false)
+	row, _ := terminal.CursorLocationForPosition(fyne.NewPos(1, 1))
+	if got := terminal.rowTexts()[row]; got != "line 10" {
+		t.Fatalf("visible row after trimming = %q", got)
+	}
+}
+
+func TestTerminalPromptIsRenderedAfterEnter(t *testing.T) {
+	app := test.NewApp()
+	defer app.Quit()
+	terminal := newInteractiveTerminal(nil)
+	window := test.NewWindow(terminal)
+	defer window.Close()
+	window.Resize(fyne.NewSize(600, 150))
+	var buffer sshclient.TerminalBuffer
+	buffer.Process([]byte(strings.Repeat("previous output\r\n", 30) + "[root@host ~]# "))
+	updateTerminalGrid(terminal, buffer.CharactersSlice(), buffer.StylesSlice(), false)
+	for _, chunk := range []string{"ls\r\n", "keys  nginx.conf  README.txt  vhost\r\n", "[root@host ~]# "} {
+		buffer.Process([]byte(chunk))
+		updateTerminalGrid(terminal, buffer.CharactersSlice(), buffer.StylesSlice(), false)
+	}
+	row, _ := buffer.CursorPosition()
+	cellHeight := terminal.PositionForCursorLocation(1, 0).Y - terminal.PositionForCursorLocation(0, 0).Y
+	expectedY := float32(row) * cellHeight
+	renderer := test.WidgetRenderer(terminal.scrollViewport.Content.(fyne.Widget))
+	var prompt strings.Builder
+	found := false
+	for _, object := range renderer.Objects() {
+		if object.Position().Y != expectedY {
+			continue
+		}
+		found = true
+		column := 0
+		width := terminal.PositionForCursorLocation(0, 1).X - terminal.PositionForCursorLocation(0, 0).X
+		for _, cell := range test.WidgetRenderer(object.(fyne.Widget)).Objects() {
+			if text, ok := cell.(*canvas.Text); ok {
+				if text.Position().X != float32(column)*width {
+					t.Fatalf("prompt cell %d has x=%v, want %v", column, text.Position().X, float32(column)*width)
+				}
+				column++
+				prompt.WriteString(text.Text)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("prompt row %d was not laid out at y=%v", row, expectedY)
+	}
+	if !strings.HasPrefix(prompt.String(), "[root@host ~]# ") {
+		t.Fatalf("visible prompt = %q", prompt.String())
 	}
 }

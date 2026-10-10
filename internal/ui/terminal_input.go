@@ -1,20 +1,30 @@
 package ui
 
 import (
+	"image/color"
 	"strings"
 	"unicode/utf8"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/driver/desktop"
 	"fyne.io/fyne/v2/widget"
+	"github.com/mattn/go-runewidth"
 )
 
 // interactiveTerminal adds keyboard focus and terminal key translation to
 // TextGrid while retaining its scrolling and rendering behaviour.
 type interactiveTerminal struct {
 	widget.TextGrid
-	onInput  func([]byte)
-	onResize func(fyne.Size)
-	onEscape func() bool
+	scrollViewport  *container.Scroll
+	clipboardSource func() fyne.Clipboard
+	onInput         func([]byte)
+	onResize        func(fyne.Size)
+	onEscape        func() bool
+	selectionAnchor terminalPoint
+	selectionEnd    terminalPoint
+	selecting       bool
+	selectionStyles map[terminalPoint]widget.TextGridStyle
 }
 
 func newInteractiveTerminal(onInput func([]byte)) *interactiveTerminal {
@@ -90,6 +100,19 @@ func (t *interactiveTerminal) TypedKey(event *fyne.KeyEvent) {
 }
 
 func (t *interactiveTerminal) TypedShortcut(shortcut fyne.Shortcut) {
+	if copy, ok := shortcut.(*fyne.ShortcutCopy); ok {
+		if t.selectedText() != "" {
+			t.copySelection(copy.Clipboard)
+		} else if copy.Mod()&fyne.KeyModifierControl != 0 {
+			t.send([]byte("\x03"))
+		}
+		return
+	}
+	if keyboard, ok := shortcut.(fyne.KeyboardShortcut); ok && keyboard.Key() == fyne.KeyC && keyboard.Mod()&(fyne.KeyModifierControl|fyne.KeyModifierSuper) != 0 && t.selectedText() != "" {
+		t.copySelection(t.clipboard())
+		return
+	}
+
 	if paste, ok := shortcut.(*fyne.ShortcutPaste); ok {
 		t.send([]byte(paste.Clipboard.Content()))
 		return
@@ -165,4 +188,263 @@ func (t *interactiveTerminal) send(data []byte) {
 	if t.onInput != nil && len(data) > 0 {
 		t.onInput(data)
 	}
+}
+
+// Selection coordinates refer to display cells, including wide-character padding.
+type terminalPoint struct{ row, column int }
+
+func (p terminalPoint) before(q terminalPoint) bool {
+	return p.row < q.row || p.row == q.row && p.column < q.column
+}
+
+func (t *interactiveTerminal) selectionBounds() (terminalPoint, terminalPoint) {
+	start, end := t.selectionAnchor, t.selectionEnd
+	if end.before(start) {
+		start, end = end, start
+	}
+	return start, end
+}
+
+func (t *interactiveTerminal) pointAt(position fyne.Position) terminalPoint {
+	row, column := t.CursorLocationForPosition(position)
+	if len(t.Rows) == 0 {
+		return terminalPoint{}
+	}
+	if row < 0 {
+		row = 0
+	}
+	if row >= len(t.Rows) {
+		row = len(t.Rows) - 1
+		column = len(t.Rows[row].Cells)
+	}
+	if column < 0 {
+		column = 0
+	}
+	if column > len(t.Rows[row].Cells) {
+		column = len(t.Rows[row].Cells)
+	}
+	// Treat a wide rune and its padding as one selectable character.
+	for i := 0; i < len(t.Rows[row].Cells); i++ {
+		width := runewidth.RuneWidth(t.Rows[row].Cells[i].Rune)
+		if width < 1 {
+			width = 1
+		}
+		if column > i && column < i+width {
+			column = i
+			break
+		}
+		i += width - 1
+	}
+	return terminalPoint{row, column}
+}
+
+func (t *interactiveTerminal) MouseDown(event *desktop.MouseEvent) {
+	if event.Button != desktop.MouseButtonPrimary {
+		return
+	}
+	t.Tapped(&event.PointEvent)
+	t.clearSelection()
+	t.selectionAnchor = t.pointAt(event.Position)
+	t.selectionEnd = t.selectionAnchor
+	t.selecting = true
+	t.Refresh()
+}
+
+func (t *interactiveTerminal) MouseUp(event *desktop.MouseEvent) {
+	if event.Button == desktop.MouseButtonPrimary {
+		t.selecting = false
+	}
+}
+
+func (t *interactiveTerminal) Dragged(event *fyne.DragEvent) {
+	if !t.selecting {
+		return
+	}
+	t.restoreSelectionStyles()
+	t.selectionEnd = t.pointAt(event.Position)
+	t.highlightSelection()
+	t.Refresh()
+}
+
+func (t *interactiveTerminal) DragEnd() { t.selecting = false }
+
+func (t *interactiveTerminal) selectedText() string {
+	start, end := t.selectionBounds()
+	if start == end || start.row < 0 || end.row >= len(t.Rows) {
+		return ""
+	}
+	var result strings.Builder
+	for row := start.row; row <= end.row; row++ {
+		from, to := 0, len(t.Rows[row].Cells)
+		if row == start.row {
+			from = start.column
+		}
+		if row == end.row {
+			to = end.column
+		}
+		for col := 0; col < len(t.Rows[row].Cells); {
+			cell := t.Rows[row].Cells[col]
+			width := runewidth.RuneWidth(cell.Rune)
+			if width < 1 {
+				width = 1
+			}
+			if col < to && col+width > from {
+				if cell.Rune == 0 {
+					result.WriteByte(' ')
+				} else {
+					result.WriteRune(cell.Rune)
+				}
+			}
+			col += width
+		}
+		if row < end.row {
+			result.WriteByte('\n')
+		}
+	}
+	return result.String()
+}
+
+func (t *interactiveTerminal) restoreSelectionStyles() {
+	for point, style := range t.selectionStyles {
+		if point.row < len(t.Rows) && point.column < len(t.Rows[point.row].Cells) {
+			t.Rows[point.row].Cells[point.column].Style = style
+		}
+	}
+	t.selectionStyles = nil
+}
+
+func (t *interactiveTerminal) clearSelection() {
+	t.restoreSelectionStyles()
+	t.selectionAnchor, t.selectionEnd = terminalPoint{}, terminalPoint{}
+	t.selecting = false
+}
+
+func (t *interactiveTerminal) highlightSelection() {
+	start, end := t.selectionBounds()
+	t.selectionStyles = make(map[terminalPoint]widget.TextGridStyle)
+	for row := start.row; row <= end.row && row < len(t.Rows); row++ {
+		for col := range t.Rows[row].Cells {
+			point := terminalPoint{row, col}
+			if point.before(start) || !point.before(end) {
+				continue
+			}
+			cell := &t.Rows[row].Cells[col]
+			t.selectionStyles[point] = cell.Style
+			style := cell.Style
+			if style == nil {
+				style = t.Rows[row].Style
+			}
+			highlighted := &widget.CustomTextGridStyle{TextStyle: fyne.TextStyle{Monospace: true}, FGColor: terminalForegroundColor, BGColor: color.NRGBA{R: 55, G: 95, B: 150, A: 255}}
+			if style != nil {
+				highlighted.TextStyle = style.Style()
+				highlighted.FGColor = style.TextColor()
+			}
+			cell.Style = highlighted
+		}
+	}
+}
+
+func (t *interactiveTerminal) clipboard() fyne.Clipboard {
+	if t.clipboardSource != nil {
+		return t.clipboardSource()
+	}
+	return nil
+}
+
+func (t *interactiveTerminal) copySelection(clipboard fyne.Clipboard) {
+	if value := t.selectedText(); value != "" && clipboard != nil {
+		clipboard.SetContent(value)
+	}
+}
+
+func (t *interactiveTerminal) TappedSecondary(event *fyne.PointEvent) {
+	if t.selectedText() == "" {
+		return
+	}
+	if canvas := fyne.CurrentApp().Driver().CanvasForObject(t); canvas != nil {
+		menu := widget.NewPopUpMenu(fyne.NewMenu("", fyne.NewMenuItem("复制", func() { t.copySelection(t.clipboard()) })), canvas)
+		menu.ShowAtPosition(event.AbsolutePosition)
+	}
+}
+
+func (t *interactiveTerminal) SetText(text string) {
+	t.clearSelection()
+	t.TextGrid.SetText(text)
+}
+
+// Keep a reference to the grid's public scroll container so output can follow
+// the bottom only when the user was already viewing it.
+func (t *interactiveTerminal) CreateRenderer() fyne.WidgetRenderer {
+	renderer := t.TextGrid.CreateRenderer()
+	for _, object := range renderer.Objects() {
+		if scroll, ok := object.(*container.Scroll); ok {
+			t.scrollViewport = scroll
+			break
+		}
+	}
+	return renderer
+}
+
+func (t *interactiveTerminal) followingOutput() bool {
+	if t.selecting || t.selectedText() != "" {
+		return false
+	}
+	scroll := t.scrollViewport
+	if len(t.Rows) == 0 || len(t.Rows) == 1 && len(t.Rows[0].Cells) == 0 {
+		return true
+	}
+	if scroll == nil || scroll.Content == nil {
+		return true
+	}
+	return scroll.Offset.Y+scroll.Size().Height >= scroll.Content.MinSize().Height-1
+}
+
+func (t *interactiveTerminal) rowTexts() []string {
+	rows := make([]string, len(t.Rows))
+	for i, row := range t.Rows {
+		var text strings.Builder
+		for _, cell := range row.Cells {
+			text.WriteRune(cell.Rune)
+		}
+		rows[i] = text.String()
+	}
+	return rows
+}
+
+func removedTerminalRows(previous, current []string) int {
+	if len(current) == 0 {
+		return len(previous)
+	}
+	// Ignore the previous last row: new bytes can extend an unfinished line.
+	for removed := 0; removed < len(previous)-1; removed++ {
+		overlap := len(previous) - removed - 1
+		if overlap > len(current) {
+			continue
+		}
+		matches := true
+		for i := 0; i < overlap; i++ {
+			if previous[removed+i] != current[i] {
+				matches = false
+				break
+			}
+		}
+		if matches {
+			return removed
+		}
+	}
+	return 0
+}
+
+// TextGrid virtualizes rows. Programmatic ScrollToOffset does not notify its
+// OnScrolled handler, and a refresh can add rows without laying them out when
+// content size is unchanged. Synchronize those rows before placing the cursor.
+func (t *interactiveTerminal) refreshVisibleRows() {
+	scroll := t.scrollViewport
+	if scroll == nil || scroll.Content == nil {
+		return
+	}
+	if scroll.OnScrolled != nil {
+		scroll.OnScrolled(scroll.Offset)
+	}
+	scroll.Content.Refresh()
 }

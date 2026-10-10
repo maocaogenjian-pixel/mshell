@@ -194,3 +194,35 @@ func BenchmarkTerminalBufferFeed(b *testing.B) {
 		}
 	}
 }
+
+func TestTerminalBufferExtendedColors(t *testing.T) {
+	tests := []struct {
+		name, sequence string
+		want           TerminalStyle
+	}{
+		{"palette", "38;5;33", TerminalStyle{Foreground: 34}},
+		{"last palette", "38;5;255", TerminalStyle{Foreground: 256}},
+		{"palette black preserves bold", "1;38;5;0", TerminalStyle{Foreground: 1, Bold: true}},
+		{"rgb", "38;2;12;34;56", TerminalStyle{ForegroundRGB: 0x0c2238, ForegroundTrueColor: true}},
+		{"rgb black", "38;2;0;0;0", TerminalStyle{ForegroundTrueColor: true}},
+		{"background", "48;5;196", TerminalStyle{Background: 197}},
+		{"rgb background", "48;2;255;128;0", TerminalStyle{BackgroundRGB: 0xff8000, BackgroundTrueColor: true}},
+		{"colon palette", "38:5:33", TerminalStyle{Foreground: 34}},
+		{"colon rgb", "38:2::12:34:56", TerminalStyle{ForegroundRGB: 0x0c2238, ForegroundTrueColor: true}},
+		{"reset foreground", "1;38;2;12;34;56;39", TerminalStyle{Bold: true}},
+		{"reset background", "48;5;196;49", TerminalStyle{}},
+		{"basic replaces rgb", "38;2;12;34;56;34", TerminalStyle{Foreground: 5}},
+		{"reset all", "38;5;33;48;2;255;128;0;0", TerminalStyle{}},
+		{"invalid palette is consumed", "1;38;5;300", TerminalStyle{Bold: true}},
+		{"incomplete rgb", "1;38;2;0", TerminalStyle{Bold: true}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var buffer TerminalBuffer
+			buffer.Process([]byte("\x1b[" + tt.sequence + "mX"))
+			if buffer.Text() != "X" || len(buffer.Styles) != 1 || buffer.Styles[0] != tt.want {
+				t.Fatalf("text=%q styles=%+v want=%+v", buffer.Text(), buffer.Styles, tt.want)
+			}
+		})
+	}
+}

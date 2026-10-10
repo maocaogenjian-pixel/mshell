@@ -1676,6 +1676,7 @@ func (a *application) createTab(title string, kind string, session config.Sessio
 		a.toggleTerminalOnly(a.fullScreenBtn)
 		return true
 	}
+	tab.terminal.clipboardSource = a.window.Clipboard
 	tab.terminal.TabWidth = 8
 	styleTerminalGrid(tab.terminal, "", nil)
 
@@ -2329,42 +2330,63 @@ var (
 		FGColor:   terminalForegroundColor,
 		BGColor:   color.Transparent,
 	}
-	terminalGridStyleCache [17][2]*widget.CustomTextGridStyle
-	initStyleCacheOnce     sync.Once
+	terminalGridStyleCache = make(map[sshclient.TerminalStyle]*widget.CustomTextGridStyle)
+	terminalGridStyleMu    sync.Mutex
 )
 
 func getTerminalGridStyle(s sshclient.TerminalStyle) *widget.CustomTextGridStyle {
-	initStyleCacheOnce.Do(func() {
-		for fg := uint8(0); fg <= 16; fg++ {
-			for b := 0; b <= 1; b++ {
-				bold := b == 1
-				var fgColor color.Color = terminalForegroundColor
-				if fg > 0 {
-					fgColor = terminalANSIColor(fg)
-				}
-				terminalGridStyleCache[fg][b] = &widget.CustomTextGridStyle{
-					TextStyle: fyne.TextStyle{Monospace: true, Bold: bold},
-					FGColor:   fgColor,
-					BGColor:   color.Transparent,
-				}
-			}
-		}
-	})
-	fg := s.Foreground
-	if fg > 16 {
-		fg = 0
+	terminalGridStyleMu.Lock()
+	defer terminalGridStyleMu.Unlock()
+	if cached := terminalGridStyleCache[s]; cached != nil {
+		return cached
 	}
-	boldIdx := 0
-	if s.Bold {
-		boldIdx = 1
+	var foreground color.Color = terminalForegroundColor
+	var background color.Color = color.Transparent
+	if s.ForegroundTrueColor {
+		foreground = terminalRGBColor(s.ForegroundRGB)
+	} else if s.Foreground > 0 {
+		foreground = terminalANSIColor(s.Foreground)
 	}
-	return terminalGridStyleCache[fg][boldIdx]
+	if s.BackgroundTrueColor {
+		background = terminalRGBColor(s.BackgroundRGB)
+	} else if s.Background > 0 {
+		background = terminalANSIColor(s.Background)
+	}
+	style := &widget.CustomTextGridStyle{TextStyle: fyne.TextStyle{Monospace: true, Bold: s.Bold}, FGColor: foreground, BGColor: background}
+	// Bound the cache even for output containing many distinct RGB values.
+	if len(terminalGridStyleCache) >= 4096 {
+		clear(terminalGridStyleCache)
+	}
+	terminalGridStyleCache[s] = style
+	return style
 }
 
 func updateTerminalGrid(term *interactiveTerminal, chars []rune, styles []sshclient.TerminalStyle, fullScreen bool) {
 	if term == nil {
 		return
 	}
+	followOutput := term.followingOutput()
+	var previousRows []string
+	var previousOffset fyne.Position
+	var rowHeight float32
+	if !fullScreen && !followOutput && term.scrollViewport != nil {
+		previousRows = term.rowTexts()
+		previousOffset = term.scrollViewport.Offset
+		rowHeight = term.PositionForCursorLocation(1, 0).Y - term.PositionForCursorLocation(0, 0).Y
+	}
+	selected := term.selectedText()
+	term.restoreSelectionStyles()
+	defer func() {
+		if selected != "" {
+			if term.selectedText() == selected {
+				term.highlightSelection()
+			} else {
+				term.clearSelection()
+			}
+		}
+		term.Refresh()
+		term.refreshVisibleRows()
+	}()
 	if len(chars) == 0 {
 		for row := range term.Rows {
 			term.Rows[row].Cells = nil
@@ -2423,7 +2445,15 @@ func updateTerminalGrid(term *interactiveTerminal, chars []rune, styles []sshcli
 	}
 	term.Rows[row] = widget.TextGridRow{Cells: cells, Style: defaultTerminalGridStyle}
 
-	if !fullScreen {
+	if len(previousRows) > 0 {
+		// The render window drops older rows when history reaches its limit.
+		// Compensate for those removed rows to keep the same output in view.
+		removed := removedTerminalRows(previousRows, term.rowTexts())
+		previousOffset.Y = fyne.Max(0, previousOffset.Y-float32(removed)*rowHeight)
+		term.scrollViewport.ScrollToOffset(previousOffset)
+	}
+	if !fullScreen && followOutput {
+		term.Refresh()
 		safeScrollToBottom(term)
 	} else {
 		term.Refresh()
@@ -2676,8 +2706,13 @@ func safeScrollToBottom(terminal *interactiveTerminal) {
 	if terminal == nil {
 		return
 	}
-	defer func() { _ = recover() }()
-	terminal.ScrollToBottom()
+	if scroll := terminal.scrollViewport; scroll != nil && scroll.Content != nil {
+		contentSize := scroll.Content.MinSize()
+		scroll.Content.Resize(fyne.NewSize(fyne.Max(contentSize.Width, scroll.Size().Width), fyne.Max(contentSize.Height, scroll.Size().Height)))
+		offset := scroll.Offset
+		offset.Y = fyne.Max(0, contentSize.Height-scroll.Size().Height)
+		scroll.ScrollToOffset(offset)
+	}
 }
 
 type outputWriter struct{ app *application }
