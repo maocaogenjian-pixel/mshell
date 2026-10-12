@@ -276,3 +276,51 @@ func TestTerminalPromptIsRenderedAfterEnter(t *testing.T) {
 		t.Fatalf("visible prompt = %q", prompt.String())
 	}
 }
+
+func TestTerminalVimScreenAfterScrollback(t *testing.T) {
+	app := test.NewApp()
+	defer app.Quit()
+	terminal := newInteractiveTerminal(nil)
+	window := test.NewWindow(terminal)
+	defer window.Close()
+	window.Resize(fyne.NewSize(600, 150))
+	var buffer sshclient.TerminalBuffer
+	buffer.Process([]byte(strings.Repeat("shell output\r\n", 80) + "$ vim"))
+	updateTerminalGrid(terminal, buffer.CharactersSlice(), buffer.StylesSlice(), false)
+	if terminal.scrollViewport.Offset.Y == 0 {
+		t.Fatal("expected scrollback before starting Vim")
+	}
+	// Vim clears the alternate screen before sending its first frame.
+	buffer.Process([]byte("\x1b[?1049h\x1b[H\x1b[2J"))
+	updateTerminalGrid(terminal, buffer.CharactersSlice(), buffer.StylesSlice(), true)
+	buffer.Process([]byte("\x1b[1;1Hfile contents\x1b[8;1H~\x1b[10;1Hstatus\x1b[H"))
+	updateTerminalGrid(terminal, buffer.CharactersSlice(), buffer.StylesSlice(), true)
+	if got := terminal.scrollViewport.Offset; got != (fyne.Position{}) {
+		t.Fatalf("Vim viewport retained shell scroll offset: %v", got)
+	}
+	row, col := terminal.CursorLocationForPosition(fyne.NewPos(1, 1))
+	if row != 0 || col != 0 {
+		t.Fatalf("Vim first visible cell = (%d, %d)", row, col)
+	}
+	// Check the virtualized renderer as well as the buffer and scroll offset.
+	renderer := test.WidgetRenderer(terminal.scrollViewport.Content.(fyne.Widget))
+	var visibleText strings.Builder
+	for _, object := range renderer.Objects() {
+		if object.Position().Y != 0 {
+			continue
+		}
+		for _, cell := range test.WidgetRenderer(object.(fyne.Widget)).Objects() {
+			if text, ok := cell.(*canvas.Text); ok {
+				visibleText.WriteString(text.Text)
+			}
+		}
+	}
+	if got := strings.TrimRight(visibleText.String(), " "); got != "file contents" {
+		t.Fatalf("rendered Vim first row = %q", got)
+	}
+	buffer.Process([]byte("\x1b[?1049l\r\n$ "))
+	updateTerminalGrid(terminal, buffer.CharactersSlice(), buffer.StylesSlice(), false)
+	if !terminal.followingOutput() {
+		t.Fatal("exiting Vim did not return to the shell prompt")
+	}
+}

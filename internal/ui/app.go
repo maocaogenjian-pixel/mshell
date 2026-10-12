@@ -2490,7 +2490,12 @@ func updateTerminalGrid(term *interactiveTerminal, chars []rune, styles []sshcli
 	if term == nil {
 		return
 	}
-	followOutput := term.followingOutput()
+	// The alternate screen has its own origin, independent of shell scrollback.
+	// Returning from it should reveal the restored shell prompt.
+	followOutput := term.renderFullScreen || term.followingOutput()
+	if term.renderFullScreen != fullScreen {
+		term.clearSelection()
+	}
 	selected := term.selectedText()
 	// Keep the logical output intact so changing the viewport can reflow it.
 	term.renderCharacters = append(term.renderCharacters[:0], chars...)
@@ -2520,6 +2525,9 @@ func updateTerminalGrid(term *interactiveTerminal, chars []rune, styles []sshcli
 			}
 		}
 		term.Refresh()
+		if fullScreen && term.scrollViewport != nil {
+			term.scrollViewport.ScrollToOffset(fyne.Position{})
+		}
 		term.refreshVisibleRows()
 	}()
 	if len(chars) == 0 {
