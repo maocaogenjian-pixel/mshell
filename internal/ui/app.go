@@ -2462,6 +2462,19 @@ func getTerminalGridStyle(s sshclient.TerminalStyle) *widget.CustomTextGridStyle
 	} else if s.Background > 0 {
 		background = terminalANSIColor(s.Background)
 	}
+	if s.Reverse {
+		if s.Background == 0 && !s.BackgroundTrueColor {
+			background = terminalBackgroundColor
+		}
+		foreground, background = background, foreground
+	} else if s.Foreground == 0 && !s.ForegroundTrueColor && (s.Background > 0 || s.BackgroundTrueColor) {
+		// Vim can set only the search background, leaving the terminal's light
+		// default text on bright yellow. Use dark text on light backgrounds.
+		r, g, b, _ := background.RGBA()
+		if (299*uint64(r)+587*uint64(g)+114*uint64(b))/1000 >= 160*257 {
+			foreground = terminalANSIColor(1)
+		}
+	}
 	style := &widget.CustomTextGridStyle{TextStyle: fyne.TextStyle{Monospace: true, Bold: s.Bold}, FGColor: foreground, BGColor: background}
 	// Bound the cache even for output containing many distinct RGB values.
 	if len(terminalGridStyleCache) >= 4096 {

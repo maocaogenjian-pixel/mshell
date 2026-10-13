@@ -304,3 +304,13 @@ func TestVimScrollRegionResize(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 }
+
+func TestTerminalReverseVideoReset(t *testing.T) {
+	var buffer TerminalBuffer
+	buffer.Process([]byte("\x1b[7mA\x1b[27mB\x1b[7mC\x1b[0mD"))
+	for i, want := range []bool{true, false, true, false} {
+		if buffer.Styles[i].Reverse != want {
+			t.Fatalf("style %d reverse = %v, want %v", i, buffer.Styles[i].Reverse, want)
+		}
+	}
+}

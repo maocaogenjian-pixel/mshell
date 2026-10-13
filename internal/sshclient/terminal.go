@@ -23,6 +23,7 @@ type TerminalStyle struct {
 	ForegroundTrueColor bool
 	BackgroundTrueColor bool
 	Bold                bool
+	Reverse             bool
 }
 
 // TerminalBuffer applies terminal control output across multiple chunks.
@@ -592,6 +593,10 @@ func (b *TerminalBuffer) applySGR(parameters string) {
 			b.CurrentStyle.Bold = true
 		case code == 22:
 			b.CurrentStyle.Bold = false
+		case code == 7:
+			b.CurrentStyle.Reverse = true
+		case code == 27:
+			b.CurrentStyle.Reverse = false
 		case code == 39:
 			b.CurrentStyle.Foreground = 0
 			b.CurrentStyle.ForegroundRGB = 0

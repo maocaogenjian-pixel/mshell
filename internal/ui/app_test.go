@@ -899,3 +899,33 @@ func TestCopySessionSaveFailureLeavesConfigurationIntact(t *testing.T) {
 		t.Fatal("ungrouped copy did not remain ungrouped")
 	}
 }
+
+func TestVimSearchHighlightColors(t *testing.T) {
+	app := test.NewApp()
+	defer app.Quit()
+	for _, tc := range []struct {
+		name, sequence         string
+		foreground, background color.Color
+	}{
+		{"yellow search", "48;5;11", terminalANSIColor(1), terminalANSIColor(12)},
+		{"rgb yellow search", "48;2;255;255;0", terminalANSIColor(1), color.NRGBA{R: 255, G: 255, A: 255}},
+		{"dark background", "44", terminalForegroundColor, terminalANSIColor(5)},
+		{"explicit text", "31;48;5;11", terminalANSIColor(2), terminalANSIColor(12)},
+		{"reverse default", "7", terminalBackgroundColor, terminalForegroundColor},
+		{"reverse yellow", "33;7", terminalBackgroundColor, terminalANSIColor(4)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			terminal := newInteractiveTerminal(nil)
+			var buffer sshclient.TerminalBuffer
+			buffer.Process([]byte("\x1b[" + tc.sequence + "mpublic\x1b[0m/plain"))
+			updateTerminalGrid(terminal, buffer.CharactersSlice(), buffer.StylesSlice(), true)
+			style := terminal.Rows[0].Cells[0].Style
+			if style.TextColor() != tc.foreground || style.BackgroundColor() != tc.background {
+				t.Fatalf("highlight colors = %v / %v, want %v / %v", style.TextColor(), style.BackgroundColor(), tc.foreground, tc.background)
+			}
+			if terminal.Rows[0].Cells[6].Style != nil {
+				t.Fatal("highlight leaked into normal text")
+			}
+		})
+	}
+}
