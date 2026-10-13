@@ -2705,6 +2705,10 @@ func (a *application) appendTabOutputBytes(tab *terminalTab, data []byte) {
 		return
 	}
 	tab.outputMu.Lock()
+	tab.resizeMu.Lock()
+	rows := tab.appliedRows
+	tab.resizeMu.Unlock()
+	tab.output.SetRows(rows)
 	tab.output.Process(data)
 	chars := tab.output.CharactersSlice()
 	styles := tab.output.StylesSlice()

@@ -226,3 +226,81 @@ func TestTerminalBufferExtendedColors(t *testing.T) {
 		})
 	}
 }
+
+func TestVimScrollAtBottomPreservesStatus(t *testing.T) {
+	var buffer TerminalBuffer
+	buffer.SetRows(5)
+	buffer.Process([]byte("\x1b[?1049hfirst\r\nsecond\r\nthird\r\nstatus\r\ncommand"))
+	buffer.Process([]byte("\x1b[1;3r\x1b[3;1H\nnew\x1b[K"))
+	if got, want := buffer.Text(), "second\nthird\nnew\nstatus\ncommand"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	row, column := buffer.CursorPosition()
+	if row != 2 || column != 3 {
+		t.Fatalf("cursor = %d,%d", row, column)
+	}
+}
+
+func TestVimLineScrolling(t *testing.T) {
+	for _, test := range []struct{ sequence, want string }{
+		{"\x1b[2;1H\x1b[M", "first\nthird\n\nstatus\ncommand"},
+		{"\x1b[2;1H\x1b[L", "first\n\nsecond\nstatus\ncommand"},
+		{"\x1b[S", "second\nthird\n\nstatus\ncommand"},
+		{"\x1b[T", "\nfirst\nsecond\nstatus\ncommand"},
+		{"\x1b[1;1H\x1bM", "\nfirst\nsecond\nstatus\ncommand"},
+		{"\x1b[99S", "\n\n\nstatus\ncommand"},
+		{"\x1b[4;1H\x1b[M", "first\nsecond\nthird\nstatus\ncommand"},
+	} {
+		t.Run(test.sequence, func(t *testing.T) {
+			var buffer TerminalBuffer
+			buffer.SetRows(5)
+			buffer.Process([]byte("\x1b[?1049hfirst\r\n\x1b[31msecond\x1b[0m\r\nthird\r\nstatus\r\ncommand\x1b[1;3r"))
+			buffer.Process([]byte(test.sequence))
+			if got := buffer.Text(); got != test.want {
+				t.Fatalf("got %q, want %q", got, test.want)
+			}
+			if len(buffer.Styles) != len(buffer.Characters) {
+				t.Fatal("styles out of sync")
+			}
+			for i, character := range buffer.Characters {
+				if character == 's' && i+1 < len(buffer.Characters) && buffer.Characters[i+1] == 'e' && buffer.Styles[i].Foreground != 2 {
+					t.Fatal("scrolled line lost its color")
+				}
+			}
+		})
+	}
+}
+
+func TestAlternateScreenDefaultScrollBoundary(t *testing.T) {
+	var buffer TerminalBuffer
+	buffer.SetRows(3)
+	buffer.Process([]byte("$ vim\x1b[?1049hone\r\ntwo\r\nthree\r\nfour"))
+	if got := buffer.Text(); got != "two\nthree\nfour" {
+		t.Fatalf("got %q", got)
+	}
+	buffer.Process([]byte("\x1b[?1049l\r\n$ "))
+	if got := buffer.Text(); got != "$ vim\n$ " {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestVimScrollRegionResize(t *testing.T) {
+	var buffer TerminalBuffer
+	buffer.SetRows(5)
+	buffer.Process([]byte("\x1b[?1049hheader\r\none\r\ntwo\r\nstatus\r\ncommand\x1b[2;3r\x1b[S"))
+	if got := buffer.Text(); got != "header\ntwo\n\nstatus\ncommand" {
+		t.Fatalf("got %q", got)
+	}
+	// Repeated output at the same size must not reset Vim's margins.
+	buffer.SetRows(5)
+	buffer.Process([]byte("\x1b[3;1H\nnew"))
+	if got := buffer.Text(); got != "header\n\nnew\nstatus\ncommand" {
+		t.Fatalf("got %q", got)
+	}
+	// A resize resets to the new screen height until Vim supplies new margins.
+	buffer.SetRows(6)
+	buffer.Process([]byte("\x1b[6;1Hbottom\r\nnext"))
+	if got := buffer.Text(); got != "\nnew\nstatus\ncommand\nbottom\nnext" {
+		t.Fatalf("got %q", got)
+	}
+}

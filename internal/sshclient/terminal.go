@@ -34,6 +34,9 @@ type TerminalBuffer struct {
 	MaxCharacters   int
 	CurrentStyle    TerminalStyle
 	AlternateScreen bool
+	rows            int
+	scrollTop       int
+	scrollBottom    int
 	savedCharacters []rune
 	savedStyles     []TerminalStyle
 	savedCursor     int
@@ -360,6 +363,11 @@ func (b *TerminalBuffer) writeRune(value rune) {
 }
 
 func (b *TerminalBuffer) newLine() {
+	if top, bottom := b.scrollRegion(); bottom > 0 && b.currentRow() == bottom {
+		b.setCursorPosition(bottom, 1)
+		b.scrollLines(top, bottom, 1, false)
+		return
+	}
 	// Normal shell output appends at the end of the buffer. Handle that hot path
 	// directly instead of finding the current row and then scanning the complete
 	// scrollback buffer again to materialize the next row. Without this shortcut,
@@ -382,7 +390,11 @@ func (b *TerminalBuffer) feedEscape(sequence []byte) {
 		return
 	}
 	if seqStr == "\x1bM" {
-		b.cursorUp(1)
+		if top, bottom := b.scrollRegion(); bottom > 0 && b.currentRow() == top {
+			b.scrollLines(top, bottom, 1, true)
+		} else {
+			b.cursorUp(1)
+		}
 		return
 	}
 	if len(sequence) < 3 || sequence[0] != '\x1b' || sequence[1] != '[' {
@@ -395,6 +407,30 @@ func (b *TerminalBuffer) feedEscape(sequence []byte) {
 		return
 	}
 	switch final {
+	case 'r':
+		parts := strings.Split(parameters, ";")
+		top, bottom := 1, b.rows
+		if len(parts) > 0 {
+			top = parseParam(parts[0], 1)
+		}
+		if len(parts) > 1 {
+			bottom = parseParam(parts[1], b.rows)
+		}
+		if top < bottom && (b.rows == 0 || bottom <= b.rows) {
+			b.scrollTop, b.scrollBottom = top, bottom
+			b.setCursorPosition(1, 1)
+		}
+	case 'L', 'M':
+		top, bottom := b.scrollRegion()
+		row := b.currentRow()
+		if bottom > 0 && row >= top && row <= bottom {
+			b.scrollLines(row, bottom, parseParam(parameters, 1), final == 'L')
+		}
+	case 'S', 'T':
+		top, bottom := b.scrollRegion()
+		if bottom > 0 {
+			b.scrollLines(top, bottom, parseParam(parameters, 1), final == 'T')
+		}
 	case 'm':
 		b.applySGR(parameters)
 	case 'K':
@@ -463,6 +499,7 @@ func (b *TerminalBuffer) applyPrivateMode(parameters string, final byte) {
 		b.savedStyle = b.CurrentStyle
 		b.clearContent()
 		b.AlternateScreen = true
+		b.scrollTop, b.scrollBottom = 0, 0
 	case 'l':
 		if !b.AlternateScreen {
 			return
@@ -475,6 +512,7 @@ func (b *TerminalBuffer) applyPrivateMode(parameters string, final byte) {
 		b.savedCharacters = nil
 		b.savedStyles = nil
 		b.AlternateScreen = false
+		b.scrollTop, b.scrollBottom = 0, 0
 	}
 }
 
@@ -676,6 +714,7 @@ func (b *TerminalBuffer) Reset() {
 	b.AlternateScreen = false
 	b.savedCharacters = nil
 	b.savedStyles = nil
+	b.scrollTop, b.scrollBottom = 0, 0
 }
 
 func (b *TerminalBuffer) IsAlternateScreen() bool { return b.AlternateScreen }
