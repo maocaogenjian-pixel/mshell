@@ -6,6 +6,7 @@ import (
 	"unicode/utf8"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/driver/desktop"
 	"fyne.io/fyne/v2/widget"
@@ -24,7 +25,9 @@ type interactiveTerminal struct {
 	renderFullScreen        bool
 	displayRowStarts        []terminalPoint
 	cursorRow, cursorColumn int
+	cursor                  *canvas.Rectangle
 	scrollViewport          *container.Scroll
+	gridContent             fyne.CanvasObject
 	clipboardSource         func() fyne.Clipboard
 	onInput                 func([]byte)
 	onResize                func(fyne.Size)
@@ -33,10 +36,15 @@ type interactiveTerminal struct {
 	selectionEnd            terminalPoint
 	selecting               bool
 	selectionStyles         map[terminalPoint]widget.TextGridStyle
+	selectionBackground     *fyne.Container
 }
 
 func newInteractiveTerminal(onInput func([]byte)) *interactiveTerminal {
-	terminal := &interactiveTerminal{onInput: onInput}
+	return newInteractiveTerminalWithCursor(onInput, nil)
+}
+
+func newInteractiveTerminalWithCursor(onInput func([]byte), cursor *canvas.Rectangle) *interactiveTerminal {
+	terminal := &interactiveTerminal{onInput: onInput, cursor: cursor}
 	terminal.Scroll = fyne.ScrollBoth
 	terminal.ExtendBaseWidget(terminal)
 	terminal.SetText("")
@@ -346,7 +354,9 @@ func (t *interactiveTerminal) highlightSelection() {
 			if style == nil {
 				style = t.Rows[row].Style
 			}
-			highlighted := &widget.CustomTextGridStyle{TextStyle: fyne.TextStyle{Monospace: true}, FGColor: terminalForegroundColor, BGColor: color.NRGBA{R: 55, G: 95, B: 150, A: 255}}
+			// Cell backgrounds are painted after the preceding cell's glyph.
+			// Keep these transparent so padding cannot cover a wide character.
+			highlighted := &widget.CustomTextGridStyle{TextStyle: fyne.TextStyle{Monospace: true}, FGColor: terminalForegroundColor, BGColor: color.Transparent}
 			if style != nil {
 				highlighted.TextStyle = style.Style()
 				highlighted.FGColor = style.TextColor()
@@ -391,10 +401,54 @@ func (t *interactiveTerminal) CreateRenderer() fyne.WidgetRenderer {
 	for _, object := range renderer.Objects() {
 		if scroll, ok := object.(*container.Scroll); ok {
 			t.scrollViewport = scroll
+			t.gridContent = scroll.Content
+			t.selectionBackground = container.NewWithoutLayout()
+			// Share the scroll viewport so highlights are clipped and move with text.
+			layers := []fyne.CanvasObject{t.selectionBackground, scroll.Content}
+			if t.cursor != nil {
+				// The caret shares the text's scroll offset and viewport clipping.
+				layers = append(layers, container.NewWithoutLayout(t.cursor))
+			}
+			scroll.Content = container.NewStack(layers...)
 			break
 		}
 	}
-	return renderer
+	return &terminalSelectionRenderer{WidgetRenderer: renderer, terminal: t}
+}
+
+type terminalSelectionRenderer struct {
+	fyne.WidgetRenderer
+	terminal *interactiveTerminal
+}
+
+func (r *terminalSelectionRenderer) Refresh() {
+	t := r.terminal
+	if t.selectionBackground != nil {
+		objects := []fyne.CanvasObject{}
+		if len(t.selectionStyles) > 0 {
+			start, end := t.selectionBounds()
+			cell := terminalCellSize()
+			for row := start.row; row <= end.row && row < len(t.Rows); row++ {
+				from, to := 0, len(t.Rows[row].Cells)
+				if row == start.row {
+					from = start.column
+				}
+				if row == end.row && end.column < to {
+					to = end.column
+				}
+				if to <= from {
+					continue
+				}
+				background := canvas.NewRectangle(color.NRGBA{R: 55, G: 95, B: 150, A: 255})
+				background.Move(fyne.NewPos(float32(from)*cell.Width, float32(row)*cell.Height))
+				background.Resize(fyne.NewSize(float32(to-from)*cell.Width, cell.Height))
+				objects = append(objects, background)
+			}
+		}
+		t.selectionBackground.Objects = objects
+		t.selectionBackground.Refresh()
+	}
+	r.WidgetRenderer.Refresh()
 }
 
 func (t *interactiveTerminal) followingOutput() bool {

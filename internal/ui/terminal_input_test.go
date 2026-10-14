@@ -2,6 +2,8 @@ package ui
 
 import (
 	"fmt"
+	"image"
+	"image/color"
 	"strings"
 	"testing"
 
@@ -132,6 +134,78 @@ func TestTerminalSelectionPreservesStylesAndSurvivesAppend(t *testing.T) {
 	}
 }
 
+func TestSelectedChineseGlyphsRemainFullyVisible(t *testing.T) {
+	app := test.NewApp()
+	defer app.Quit()
+	for _, fullScreen := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fullScreen=%v", fullScreen), func(t *testing.T) {
+			terminal := newInteractiveTerminal(nil)
+			window := test.NewWindow(terminal)
+			defer window.Close()
+			window.Resize(fyne.NewSize(400, 150))
+			text := []rune("A中文测试B\n下一行")
+			styles := make([]sshclient.TerminalStyle, len(text))
+			for i := range styles {
+				styles[i] = sshclient.TerminalStyle{ForegroundTrueColor: true, ForegroundRGB: 0x00ffff}
+			}
+			updateTerminalGrid(terminal, text, styles, fullScreen)
+			foreground := color.NRGBA{G: 255, B: 255, A: 255}
+			ink := func(img image.Image) int {
+				count := 0
+				for y := img.Bounds().Min.Y; y < img.Bounds().Max.Y; y++ {
+					for x := img.Bounds().Min.X; x < img.Bounds().Max.X; x++ {
+						if color.NRGBAModel.Convert(img.At(x, y)) == foreground {
+							count++
+						}
+					}
+				}
+				return count
+			}
+			before := ink(window.Canvas().Capture())
+			if before == 0 {
+				t.Fatal("baseline image has no rendered text")
+			}
+			for _, reverse := range []bool{false, true} {
+				// Selection must also override opaque ANSI backgrounds, including
+				// those on the padding cells in the second half of Chinese glyphs.
+				for i := range styles {
+					styles[i].Background = 2
+				}
+				updateTerminalGrid(terminal, text, styles, fullScreen)
+				terminal.selectionAnchor = terminalPoint{0, 1}
+				terminal.selectionEnd = terminalPoint{1, 6}
+				if reverse {
+					terminal.selectionAnchor, terminal.selectionEnd = terminal.selectionEnd, terminal.selectionAnchor
+				}
+				terminal.highlightSelection()
+				terminal.Refresh()
+				if after := ink(window.Canvas().Capture()); after != before {
+					t.Fatalf("reverse=%v: selected text has %d foreground pixels, want %d; glyphs were obscured", reverse, after, before)
+				}
+				if got := terminal.selectedText(); got != "中文测试B\n下一行" {
+					t.Fatalf("selected text = %q", got)
+				}
+				if len(terminal.selectionBackground.Objects) != 2 {
+					t.Fatal("expected one background rectangle per selected row")
+				}
+				cell := terminalCellSize()
+				background := terminal.selectionBackground.Objects[0]
+				if background.Position() != fyne.NewPos(cell.Width, 0) || background.Size() != fyne.NewSize(9*cell.Width, cell.Height) {
+					t.Fatal("highlight does not cover both halves of selected Chinese characters")
+				}
+				terminal.clearSelection()
+				terminal.Refresh()
+				if terminal.Rows[0].Cells[2].Style.BackgroundColor() != terminalANSIColor(2) {
+					t.Fatal("clearing selection did not restore the padding cell's ANSI background")
+				}
+				if len(terminal.selectionBackground.Objects) != 0 {
+					t.Fatal("selection background remained after clearing selection")
+				}
+			}
+		})
+	}
+}
+
 func TestTerminalCopyShortcutDoesNotSendInterrupt(t *testing.T) {
 	app := test.NewApp()
 	defer app.Quit()
@@ -249,7 +323,7 @@ func TestTerminalPromptIsRenderedAfterEnter(t *testing.T) {
 	row, _ := buffer.CursorPosition()
 	cellHeight := terminal.PositionForCursorLocation(1, 0).Y - terminal.PositionForCursorLocation(0, 0).Y
 	expectedY := float32(row) * cellHeight
-	renderer := test.WidgetRenderer(terminal.scrollViewport.Content.(fyne.Widget))
+	renderer := test.WidgetRenderer(terminal.gridContent.(fyne.Widget))
 	var prompt strings.Builder
 	found := false
 	for _, object := range renderer.Objects() {
@@ -303,7 +377,7 @@ func TestTerminalVimScreenAfterScrollback(t *testing.T) {
 		t.Fatalf("Vim first visible cell = (%d, %d)", row, col)
 	}
 	// Check the virtualized renderer as well as the buffer and scroll offset.
-	renderer := test.WidgetRenderer(terminal.scrollViewport.Content.(fyne.Widget))
+	renderer := test.WidgetRenderer(terminal.gridContent.(fyne.Widget))
 	var visibleText strings.Builder
 	for _, object := range renderer.Objects() {
 		if object.Position().Y != 0 {

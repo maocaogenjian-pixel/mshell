@@ -675,6 +675,72 @@ type asyncMockSession struct {
 	writeCh chan []byte
 }
 
+type closingMockSession struct {
+	mockTerminalSession
+	closed bool
+}
+
+func (m *closingMockSession) Close() error {
+	m.closed = true
+	return nil
+}
+
+func TestConnectionReplacesFocusedTab(t *testing.T) {
+	w := test.NewWindow(nil)
+	defer w.Close()
+	a := &application{window: w, selected: -1}
+	a.build()
+	defer a.closeSession()
+	first := a.activeTab()
+	focused := a.createTab("focused", "local", config.Session{})
+	last := a.createTab("last", "ssh", config.Session{})
+	a.tabs = append(a.tabs, focused, last)
+	a.selectTab(focused.id)
+	oldClient := &closingMockSession{}
+	focused.client = oldClient
+	session := config.Session{Name: "new server", Host: "example.test", Port: 22}
+	replacement := a.prepareConnectionTab(session)
+	if len(a.tabs) != 3 || a.tabs[0] != first || a.tabs[1] != replacement || a.tabs[2] != last {
+		t.Fatal("connection did not replace the focused tab in place")
+	}
+	if !oldClient.closed || a.activeTab() != replacement || w.Canvas().Focused() != replacement.terminal {
+		t.Fatal("previous session was not closed or replacement did not receive focus")
+	}
+	if replacement.session != session || replacement.kind != "ssh" {
+		t.Fatal("replacement lost SSH session information")
+	}
+	a.finishTabDisconnect(focused, oldClient, "local", nil)
+	if a.activeTab() != replacement || replacement.client != nil {
+		t.Fatal("old disconnect callback affected replacement")
+	}
+}
+
+func TestDisconnectPreservesSessionAndFocus(t *testing.T) {
+	w := test.NewWindow(nil)
+	defer w.Close()
+	a := &application{window: w, selected: -1}
+	a.build()
+	defer a.closeSession()
+	tab := a.activeTab()
+	tab.kind = "ssh"
+	tab.session = config.Session{Name: "server", Host: "example.test", Port: 22}
+	session := tab.session
+	client := &closingMockSession{}
+	tab.client = client
+	a.client = client
+	a.disconnect()
+	if !client.closed || len(a.tabs) != 1 || a.activeTab() != tab {
+		t.Fatal("disconnect should close the connection and retain its tab")
+	}
+	a.finishTabDisconnect(tab, client, "ssh", nil)
+	if tab.client != nil || a.client != nil || tab.session != session || tab.kind != "ssh" {
+		t.Fatal("disconnected tab must retain its session for reconnect")
+	}
+	if w.Canvas().Focused() != tab.terminal || !strings.Contains(tab.terminal.Text(), "按回车重新连接") {
+		t.Fatal("disconnected terminal should have keyboard focus and reconnect prompt")
+	}
+}
+
 func (m *asyncMockSession) Write(data []byte) error {
 	cp := make([]byte, len(data))
 	copy(cp, data)
@@ -701,6 +767,73 @@ func TestSendTerminalInputNonBlocking(t *testing.T) {
 		}
 	case <-time.After(1 * time.Second):
 		t.Fatal("timed out waiting for input delivered to tab.client")
+	}
+}
+
+func TestTerminalCursorScrollsWithTextAndIsClipped(t *testing.T) {
+	app := test.NewApp()
+	defer app.Quit()
+	w := test.NewWindow(nil)
+	defer w.Close()
+	a := &application{window: w}
+	tab := a.createTab("terminal", "ssh", config.Session{})
+	a.tabs = []*terminalTab{tab}
+	a.activeTabID = tab.id
+	defer func() {
+		tab.inputCloseOnce.Do(func() { close(tab.inputStop) })
+		tab.resizeMu.Lock()
+		if tab.resizeTimer != nil {
+			tab.resizeTimer.Stop()
+		}
+		tab.resizeMu.Unlock()
+	}()
+	w.SetContent(tab.terminalViewport)
+	w.Resize(fyne.NewSize(600, 300))
+	tab.client = &mockTerminalSession{}
+	a.appendTabOutput(tab, strings.Repeat("previous output\r\n", 60)+"$ ")
+	// Put the caret a few rows above the bottom to observe it moving before
+	// it leaves the viewport. No output arrives during the scroll operations.
+	a.updateTabTerminalCursorAt(tab, 57, 2)
+	cursorPixels := func() (count int, meanY float32) {
+		img := w.Canvas().Capture()
+		totalY := 0
+		for y := img.Bounds().Min.Y; y < img.Bounds().Max.Y; y++ {
+			for x := img.Bounds().Min.X; x < img.Bounds().Max.X; x++ {
+				if color.NRGBAModel.Convert(img.At(x, y)) == terminalCursorColor {
+					count++
+					totalY += y
+				}
+			}
+		}
+		if count > 0 {
+			meanY = float32(totalY) / float32(count)
+		}
+		return
+	}
+	count, originalY := cursorPixels()
+	if count == 0 {
+		t.Fatal("caret is not visible before scrolling")
+	}
+	scroll := tab.terminal.scrollViewport
+	height := terminalCellSize().Height
+	scroll.ScrollToOffset(scroll.Offset.Subtract(fyne.NewPos(0, height)))
+	count, scrolledY := cursorPixels()
+	if count == 0 || scrolledY-originalY != height {
+		t.Fatalf("caret moved by %v pixels, want %v", scrolledY-originalY, height)
+	}
+	scroll.ScrollToTop()
+	// A blink must not paint the offscreen caret over historical output.
+	a.setTabTerminalCursorVisible(tab, true)
+	if count, _ := cursorPixels(); count != 0 {
+		t.Fatal("offscreen caret remained visible over scrollback")
+	}
+	a.appendTabOutput(tab, "new output\r\n$ ")
+	if count, _ := cursorPixels(); count != 0 {
+		t.Fatal("output restored the caret over scrollback")
+	}
+	scroll.ScrollToBottom()
+	if count, _ := cursorPixels(); count == 0 {
+		t.Fatal("caret did not return when scrolling back to the prompt")
 	}
 }
 

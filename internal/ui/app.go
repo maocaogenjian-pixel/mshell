@@ -1756,9 +1756,10 @@ func (a *application) createTab(title string, kind string, session config.Sessio
 		inputStop:      make(chan struct{}),
 	}
 	tab.output.MaxCharacters = maxTerminalCharacters
-	tab.terminal = newInteractiveTerminal(func(data []byte) {
+	tab.terminalCursor = canvas.NewRectangle(terminalCursorHidden)
+	tab.terminal = newInteractiveTerminalWithCursor(func(data []byte) {
 		a.sendTerminalInput(data)
-	})
+	}, tab.terminalCursor)
 	tab.terminal.onResize = func(size fyne.Size) {
 		a.scheduleTerminalResize(tab, size)
 		a.updateTabTerminalCursorAt(tab, tab.terminal.cursorRow, tab.terminal.cursorColumn)
@@ -1775,9 +1776,7 @@ func (a *application) createTab(title string, kind string, session config.Sessio
 	styleTerminalGrid(tab.terminal, "", nil)
 
 	bg := canvas.NewRectangle(terminalBackgroundColor)
-	tab.terminalCursor = canvas.NewRectangle(terminalCursorHidden)
-	cursorLayer := container.NewWithoutLayout(tab.terminalCursor)
-	tab.terminalViewport = container.NewStack(bg, container.NewPadded(tab.terminal), cursorLayer)
+	tab.terminalViewport = container.NewStack(bg, container.NewPadded(tab.terminal))
 
 	go func(t *terminalTab) {
 		for {
@@ -2105,6 +2104,12 @@ func (a *application) startLocalClientForTab(tab *terminalTab) {
 	go func() {
 		client, err := localterminal.Start(tabOutputWriter{app: a, tab: tab}, rows, columns)
 		fyne.Do(func() {
+			if a.getTab(tab.id) != tab {
+				if client != nil {
+					_ = client.Close()
+				}
+				return
+			}
 			if err != nil {
 				tab.statusDotColor = statusErrorColor
 				a.renderTabBar()
@@ -2143,6 +2148,16 @@ func (a *application) connect() {
 }
 
 func (a *application) connectSession(s config.Session, hostApproved bool) {
+	if a.connecting {
+		return
+	}
+	tab := a.prepareConnectionTab(s)
+	a.connectSessionInTab(tab, s, hostApproved)
+}
+
+// Replace the focused terminal in place. A fresh tab object isolates pending
+// output and disconnect callbacks from the previous session.
+func (a *application) prepareConnectionTab(s config.Session) *terminalTab {
 	connName := s.Name
 	if connName == "" {
 		connName = netLabel(s)
@@ -2150,9 +2165,22 @@ func (a *application) connectSession(s config.Session, hostApproved bool) {
 
 	tab := a.createTab(connName, "ssh", s)
 	tab.statusDotColor = statusConnectingColor
-	a.tabs = append(a.tabs, tab)
+	previous := a.activeTab()
+	index := len(a.tabs)
+	for i, candidate := range a.tabs {
+		if candidate == previous {
+			index = i
+			break
+		}
+	}
+	a.tabs = append(a.tabs, nil)
+	copy(a.tabs[index+1:], a.tabs[index:])
+	a.tabs[index] = tab
 	a.selectTab(tab.id)
-	a.connectSessionInTab(tab, s, hostApproved)
+	if previous != nil {
+		a.closeTab(previous.id)
+	}
+	return tab
 }
 
 func (a *application) reconnectTab(tab *terminalTab) {
@@ -2192,6 +2220,12 @@ func (a *application) connectSessionInTab(tab *terminalTab, s config.Session, ho
 		client, err := sshclient.Connect(context.Background(), options, tabOutputWriter{app: a, tab: tab})
 		fyne.Do(func() {
 			a.connecting = false
+			if a.getTab(tab.id) != tab {
+				if client != nil {
+					_ = client.Close()
+				}
+				return
+			}
 			if err != nil {
 				if a.activeTab() == tab {
 					a.connectBtn.Enable()
@@ -2234,7 +2268,10 @@ func (a *application) confirmHostKey(tab *terminalTab, s config.Session, unknown
 	dialog.ShowConfirm("确认服务器身份", message, func(ok bool) {
 		if !ok {
 			a.setStatus("已取消连接")
-			a.closeActiveTerminal()
+			a.closeTab(tab.id)
+			return
+		}
+		if a.getTab(tab.id) != tab {
 			return
 		}
 		s.HostKeyFingerprint = unknown.Fingerprint
@@ -2262,29 +2299,32 @@ func (a *application) confirmHostKey(tab *terminalTab, s config.Session, unknown
 
 func (a *application) waitForTabDisconnect(tab *terminalTab, client terminalSession, kind string) {
 	err := client.Wait()
-	fyne.Do(func() {
-		if tab.client != client {
-			return
-		}
-		tab.client = nil
-		tab.statusDotColor = statusIdleColor
-		if a.activeTab() == tab {
-			a.client = nil
-			a.disconnectBtn.Disable()
-			a.connectBtn.Enable()
-			a.setTerminalCursorVisible(false)
-		}
-		if kind == "local" {
-			a.appendTabOutput(tab, "\n--- 本机终端已退出 ---\n")
+	fyne.Do(func() { a.finishTabDisconnect(tab, client, kind, err) })
+}
+
+func (a *application) finishTabDisconnect(tab *terminalTab, client terminalSession, kind string, err error) {
+	if tab.client != client {
+		return
+	}
+	tab.client = nil
+	tab.statusDotColor = statusIdleColor
+	if a.activeTab() == tab {
+		a.client = nil
+		a.disconnectBtn.Disable()
+		a.connectBtn.Enable()
+		a.setTerminalCursorVisible(false)
+		a.window.Canvas().Focus(tab.terminal)
+	}
+	if kind == "local" {
+		a.appendTabOutput(tab, "\n--- 本机终端已退出 ---\n")
+	} else {
+		if err != nil && !strings.Contains(err.Error(), "closed") && !strings.Contains(err.Error(), "signal: killed") {
+			a.appendTabOutput(tab, "\n--- 远程会话结束："+err.Error()+" ---\n按回车重新连接\n")
 		} else {
-			if err != nil && !strings.Contains(err.Error(), "closed") && !strings.Contains(err.Error(), "signal: killed") {
-				a.appendTabOutput(tab, "\n--- 远程会话结束："+err.Error()+" ---\n按回车重新连接\n")
-			} else {
-				a.appendTabOutput(tab, "\n--- 连接已断开，按回车重新连接 ---\n")
-			}
+			a.appendTabOutput(tab, "\n--- 连接已断开，按回车重新连接 ---\n")
 		}
-		a.renderTabBar()
-	})
+	}
+	a.renderTabBar()
 }
 
 func (a *application) sendCommand(command string) {
@@ -2320,7 +2360,10 @@ func (a *application) disconnect() {
 	if tab == nil || tab.client == nil || tab.kind != "ssh" {
 		return
 	}
-	a.closeTab(tab.id)
+	if err := tab.client.Close(); err != nil {
+		a.showError(err)
+	}
+	a.window.Canvas().Focus(tab.terminal)
 }
 
 func (a *application) startLocalShell() {
@@ -2754,23 +2797,20 @@ func (a *application) updateTabTerminalCursorAt(tab *terminalTab, row, column in
 	tab.terminal.cursorRow, tab.terminal.cursorColumn = row, column
 	row, column = tab.terminal.displayCursor(row, column)
 	textSize := fyne.MeasureText("M", theme.Size(theme.SizeNameText), fyne.TextStyle{Monospace: true})
-	padding := theme.Size(theme.SizeNamePadding)
-	availableHeight := tab.terminalViewport.Size().Height - padding*2
-	visibleRows := int(availableHeight / textSize.Height)
 	position, cellSize, ok := terminalCellPosition(tab.terminal, row, column)
 	if !ok {
-		if visibleRows > 0 && row >= visibleRows {
-			row = visibleRows - 1
-		}
 		position = fyne.NewPos(float32(column)*textSize.Width, float32(row)*textSize.Height)
 		cellSize = textSize
+	} else if scroll := tab.terminal.scrollViewport; scroll != nil {
+		// TextGrid reports viewport coordinates; the caret now lives in content.
+		position = position.Add(scroll.Offset)
 	}
-	x := padding + position.X - cellSize.Width*0.18
-	if x < padding {
-		x = padding
+	x := position.X - cellSize.Width*0.18
+	if x < 0 {
+		x = 0
 	}
 	tab.terminalCursor.Resize(fyne.NewSize(cellSize.Width*0.35, cellSize.Height))
-	tab.terminalCursor.Move(fyne.NewPos(x, padding+position.Y))
+	tab.terminalCursor.Move(fyne.NewPos(x, position.Y))
 	if tab.client != nil {
 		a.setTabTerminalCursorVisible(tab, true)
 		select {
