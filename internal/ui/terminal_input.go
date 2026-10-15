@@ -115,6 +115,14 @@ func (t *interactiveTerminal) TypedKey(event *fyne.KeyEvent) {
 		return
 	}
 	if sequence, ok := terminalKeySequences[event.Name]; ok {
+		if event.Name == fyne.KeyReturn || event.Name == fyne.KeyEnter {
+			// Resume following before sending input, even if the remote shell
+			// takes time to respond or a history selection was still active.
+			t.clearSelection()
+			t.Refresh()
+			safeScrollToBottom(t)
+			t.refreshVisibleRows()
+		}
 		t.send([]byte(sequence))
 	}
 }

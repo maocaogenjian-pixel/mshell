@@ -283,6 +283,53 @@ func TestTerminalOutputKeepsScrolledViewport(t *testing.T) {
 	}
 }
 
+func TestTerminalEnterReturnsFromScrollback(t *testing.T) {
+	app := test.NewApp()
+	defer app.Quit()
+	for _, key := range []fyne.KeyName{fyne.KeyReturn, fyne.KeyEnter} {
+		for _, selected := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/selected=%v", key, selected), func(t *testing.T) {
+				var received []byte
+				terminal := newInteractiveTerminal(nil)
+				window := test.NewWindow(terminal)
+				defer window.Close()
+				window.Resize(fyne.NewSize(300, 150))
+				text := strings.Repeat("previous output\n", 40) + "$ "
+				terminal.SetText(text)
+				scroll := terminal.scrollViewport
+				scroll.ScrollToTop()
+				if selected {
+					terminal.selectionEnd = terminalPoint{0, 8}
+					terminal.highlightSelection()
+					terminal.selecting = true
+					terminal.Refresh()
+				}
+				if terminal.followingOutput() {
+					t.Fatal("expected viewport to be viewing history")
+				}
+				terminal.onInput = func(data []byte) {
+					if !terminal.followingOutput() {
+						t.Fatal("enter did not restore the viewport before sending input")
+					}
+					received = append(received, data...)
+				}
+				terminal.TypedKey(&fyne.KeyEvent{Name: key})
+				if string(received) != "\r" {
+					t.Fatalf("enter input = %q, want carriage return", received)
+				}
+				if terminal.selectedText() != "" || terminal.selecting || len(terminal.selectionBackground.Objects) != 0 {
+					t.Fatal("enter retained the history selection")
+				}
+				before := scroll.Offset.Y
+				updateTerminalGrid(terminal, []rune(text+"\nnew output\n$ "), nil, false)
+				if scroll.Offset.Y <= before || !terminal.followingOutput() {
+					t.Fatal("output after enter did not follow the prompt")
+				}
+			})
+		}
+	}
+}
+
 func TestTerminalViewportStaysOnSameLineWhenHistoryIsTrimmed(t *testing.T) {
 	app := test.NewApp()
 	defer app.Quit()
