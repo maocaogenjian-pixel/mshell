@@ -919,10 +919,10 @@ func (a *application) build() {
 	// centre, including the horizontally scrollable command list.
 	centeredCommands := container.New(layout.NewCustomPaddedVBoxLayout(0), layout.NewSpacer(), a.quickCommandsBox, layout.NewSpacer())
 	quickCommandsScroll := container.NewHScroll(centeredCommands)
-	addQuickCmdBtn := widget.NewButtonWithIcon("添加", theme.ContentAddIcon(), a.showAddQuickCommandDialog)
-	manageQuickCmdBtn := widget.NewButtonWithIcon("管理", theme.DocumentCreateIcon(), a.showManageQuickCommandsDialog)
+	addQuickCmdBtn := newCommandBarButton("添加", theme.ContentAddIcon(), a.showAddQuickCommandDialog)
+	manageQuickCmdBtn := newCommandBarButton("管理", theme.DocumentCreateIcon(), a.showManageQuickCommandsDialog)
 	quickCmdActions := container.NewHBox(addQuickCmdBtn, manageQuickCmdBtn)
-	quickCmdLabel := widget.NewLabelWithStyle("常用命令:", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	quickCmdLabel := newCommandBarLabel("常用命令:")
 	quickCommandsBar := container.NewBorder(nil, nil, container.NewCenter(quickCmdLabel), container.NewCenter(quickCmdActions), quickCommandsScroll)
 
 	a.connTitle = widget.NewLabelWithStyle("本机终端", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
@@ -3045,7 +3045,7 @@ func shellPrompt(username, hostname string) string {
 var _ io.Writer = outputWriter{}
 
 type quickCommandButton struct {
-	widget.Button
+	commandBarButton
 	app     *application
 	command config.QuickCommand
 }
