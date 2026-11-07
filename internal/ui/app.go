@@ -23,6 +23,7 @@ import (
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/driver/desktop"
+	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 	"github.com/mattn/go-runewidth"
@@ -914,12 +915,15 @@ func (a *application) build() {
 	}
 	a.refreshQuickCommands()
 
-	quickCommandsScroll := container.NewHScroll(a.quickCommandsBox)
+	// Keep each control at its natural height and share the bar's vertical
+	// centre, including the horizontally scrollable command list.
+	centeredCommands := container.New(layout.NewCustomPaddedVBoxLayout(0), layout.NewSpacer(), a.quickCommandsBox, layout.NewSpacer())
+	quickCommandsScroll := container.NewHScroll(centeredCommands)
 	addQuickCmdBtn := widget.NewButtonWithIcon("添加", theme.ContentAddIcon(), a.showAddQuickCommandDialog)
 	manageQuickCmdBtn := widget.NewButtonWithIcon("管理", theme.DocumentCreateIcon(), a.showManageQuickCommandsDialog)
 	quickCmdActions := container.NewHBox(addQuickCmdBtn, manageQuickCmdBtn)
 	quickCmdLabel := widget.NewLabelWithStyle("常用命令:", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
-	quickCommandsBar := container.NewBorder(nil, nil, quickCmdLabel, quickCmdActions, quickCommandsScroll)
+	quickCommandsBar := container.NewBorder(nil, nil, container.NewCenter(quickCmdLabel), container.NewCenter(quickCmdActions), quickCommandsScroll)
 
 	a.connTitle = widget.NewLabelWithStyle("本机终端", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 	a.status = widget.NewLabel("未连接")
