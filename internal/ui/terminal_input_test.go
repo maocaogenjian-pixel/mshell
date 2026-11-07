@@ -9,10 +9,43 @@ import (
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
+	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/driver/desktop"
 	"fyne.io/fyne/v2/test"
 	"mshell/internal/sshclient"
 )
+
+func TestTerminalUnderscoreVisibleOnBottomInputRow(t *testing.T) {
+	app := test.NewApp()
+	defer app.Quit()
+	w := test.NewWindow(nil)
+	defer w.Close()
+	terminal := newInteractiveTerminal(nil)
+	w.SetContent(container.NewStack(canvas.NewRectangle(terminalBackgroundColor), terminal))
+	cell := terminalCellSize()
+	w.Resize(fyne.NewSize(cell.Width*40, cell.Height*5))
+	prefix := strings.Repeat("previous output\n", 20)
+	underscorePixels := func(suffix string) int {
+		terminal.SetText(prefix + "$ test 1234" + suffix)
+		without := w.Canvas().Capture()
+		terminal.SetText(prefix + "$ test_1234" + suffix)
+		with := w.Canvas().Capture()
+		different := 0
+		for y := with.Bounds().Min.Y; y < with.Bounds().Max.Y; y++ {
+			for x := with.Bounds().Min.X; x < with.Bounds().Max.X; x++ {
+				if with.At(x, y) != without.At(x, y) {
+					different++
+				}
+			}
+		}
+		return different
+	}
+	inputPixels := underscorePixels("")
+	historyPixels := underscorePixels("\n")
+	if inputPixels == 0 || inputPixels < historyPixels {
+		t.Fatalf("input underscore has %d visible pixels, want at least %d as in completed output", inputPixels, historyPixels)
+	}
+}
 
 func TestInteractiveTerminalSendsKeys(t *testing.T) {
 	var received []byte

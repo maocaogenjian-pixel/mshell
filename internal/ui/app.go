@@ -2673,11 +2673,14 @@ func terminalRenderWindow(chars []rune, styles []sshclient.TerminalStyle, cursor
 	start := 0
 	if len(chars) > maxRenderedCharacters {
 		start = len(chars) - maxRenderedCharacters
-		// Prefer beginning on a complete line. A single exceptionally long line
-		// is allowed to start mid-line so it cannot defeat the character bound.
+		// Prefer beginning on a complete line, but never discard the whole
+		// window just because a long log record ends with a newline. Retain its
+		// tail in that case so continuous output does not flash an empty screen.
 		for i := start; i < len(chars); i++ {
 			if chars[i] == '\n' {
-				start = i + 1
+				if i+1 < len(chars) {
+					start = i + 1
+				}
 				break
 			}
 		}
@@ -2712,7 +2715,7 @@ func terminalRenderWindow(chars []rune, styles []sshclient.TerminalStyle, cursor
 	if cursorRow < removedRows {
 		return chars, styles, cursorRow, cursorColumn
 	}
-	if chars[start-1] != '\n' {
+	if chars[start-1] != '\n' && cursorRow == removedRows {
 		removedColumns := 0
 		lineStart := start - 1
 		for lineStart >= 0 && chars[lineStart] != '\n' {

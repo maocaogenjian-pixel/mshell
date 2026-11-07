@@ -417,11 +417,39 @@ func (t *interactiveTerminal) CreateRenderer() fyne.WidgetRenderer {
 				// The caret shares the text's scroll offset and viewport clipping.
 				layers = append(layers, container.NewWithoutLayout(t.cursor))
 			}
-			scroll.Content = container.NewStack(layers...)
+			scroll.Content = container.New(&terminalContentLayout{terminal: t}, layers...)
 			break
 		}
 	}
 	return &terminalSelectionRenderer{WidgetRenderer: renderer, terminal: t}
+}
+
+// TextGrid's cell height is rounded, while glyphs can extend below it. Keep
+// space inside the scrollable content so the last row's underscore/descenders
+// are not clipped when following the prompt at the bottom of the viewport.
+type terminalContentLayout struct {
+	terminal *interactiveTerminal
+}
+
+func (l *terminalContentLayout) bottomPadding() float32 {
+	if l.terminal.renderFullScreen {
+		return 0
+	}
+	return 4
+}
+
+func (l *terminalContentLayout) MinSize(objects []fyne.CanvasObject) fyne.Size {
+	size := l.terminal.gridContent.MinSize()
+	size.Height += l.bottomPadding()
+	return size
+}
+
+func (l *terminalContentLayout) Layout(objects []fyne.CanvasObject, size fyne.Size) {
+	size.Height = fyne.Max(0, size.Height-l.bottomPadding())
+	for _, object := range objects {
+		object.Move(fyne.Position{})
+		object.Resize(size)
+	}
 }
 
 type terminalSelectionRenderer struct {

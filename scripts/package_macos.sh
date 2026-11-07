@@ -4,9 +4,19 @@ set -e
 # 切换到项目根目录
 cd "$(dirname "$0")/.."
 PROJECT_ROOT=$(pwd)
+HOST_GOOS=$(go env GOHOSTOS)
+HOST_GOARCH=$(go env GOHOSTARCH)
+# Go 1.25 最低支持 macOS 12；同时设置编译、链接和应用元数据，
+# 避免新版 Xcode SDK 默认生成只能在构建机系统版本上运行的程序。
+export MACOSX_DEPLOYMENT_TARGET=12.0
+export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+export CGO_CFLAGS="${CGO_CFLAGS:-} -mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET"
+export CGO_CXXFLAGS="${CGO_CXXFLAGS:-} -mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET"
+export CGO_LDFLAGS="${CGO_LDFLAGS:-} -mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET"
 
 APP_NAME="MShell"
 VERSION="6.0.0"
+PACKAGE_SUFFIX="${MSHELL_PACKAGE_SUFFIX:-}"
 DIST_DIR="$PROJECT_ROOT/dist"
 APP_BUNDLE="$DIST_DIR/$APP_NAME.app"
 CONTENTS_DIR="$APP_BUNDLE/Contents"
@@ -22,7 +32,7 @@ rm -rf "$DIST_DIR"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
 echo "==> 2. 生成高清应用图标 (icns)..."
-go run ./scripts/gen_icon.go "$DIST_DIR/icon.png"
+GOOS="$HOST_GOOS" GOARCH="$HOST_GOARCH" go run ./scripts/gen_icon.go "$DIST_DIR/icon.png"
 
 ICONSET="$DIST_DIR/icon.iconset"
 mkdir -p "$ICONSET"
@@ -42,6 +52,12 @@ rm -rf "$ICONSET" "$DIST_DIR/icon.png"
 
 echo "==> 3. 编译二进制可执行程序..."
 CGO_ENABLED=1 go build -ldflags "-s -w" -o "$MACOS_DIR/mshell" ./cmd/mshell
+# 检查实际二进制的系统要求，不能只依赖 Info.plist。
+BINARY_MIN_OS=$(otool -l "$MACOS_DIR/mshell" | awk '/LC_BUILD_VERSION|LC_VERSION_MIN_MACOSX/ {found=1; next} found && ($1 == "minos" || $1 == "version") {print $2; exit}')
+if [ "$BINARY_MIN_OS" != "$MACOSX_DEPLOYMENT_TARGET" ]; then
+    echo "错误：程序最低系统版本为 $BINARY_MIN_OS，预期为 $MACOSX_DEPLOYMENT_TARGET，停止打包。" >&2
+    exit 1
+fi
 chmod +x "$MACOS_DIR/mshell"
 bash "$PROJECT_ROOT/scripts/bundle_zmodem.sh" "$MACOS_DIR" "$RESOURCES_DIR"
 
@@ -70,7 +86,7 @@ cat <<EOF > "$CONTENTS_DIR/Info.plist"
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>LSMinimumSystemVersion</key>
-    <string>11.0</string>
+    <string>$MACOSX_DEPLOYMENT_TARGET</string>
 </dict>
 </plist>
 EOF
@@ -79,11 +95,11 @@ echo -n "APPL????" > "$CONTENTS_DIR/PkgInfo"
 
 echo "==> 5. 生成精美 DMG 背景图 (小窗口居中、MShell在左、Applications在右、中置箭头)..."
 BG_IMG="$DIST_DIR/dmg_background.png"
-go run ./scripts/gen_dmg_bg.go "$BG_IMG"
+GOOS="$HOST_GOOS" GOARCH="$HOST_GOARCH" go run ./scripts/gen_dmg_bg.go "$BG_IMG"
 
 echo "==> 6. 制作 DMG 安装磁盘镜像 (定制窗口布局)..."
 TEMP_DMG="$DIST_DIR/pack_temp.dmg"
-FINAL_DMG="$DIST_DIR/$APP_NAME-$VERSION.dmg"
+FINAL_DMG="$DIST_DIR/$APP_NAME-$VERSION$PACKAGE_SUFFIX.dmg"
 MOUNT_DIR="/Volumes/$APP_NAME"
 
 # 如果已挂载则先卸载
@@ -142,8 +158,9 @@ fi
 rm -f "$BG_IMG"
 
 echo "==> 7. 生成分发 ZIP 压缩包..."
-(cd "$DIST_DIR" && zip -q -r -y "$APP_NAME-$VERSION-macOS.zip" "$APP_NAME.app")
-echo "✓ ZIP 发布包已生成: $DIST_DIR/$APP_NAME-$VERSION-macOS.zip"
+FINAL_ZIP="$DIST_DIR/$APP_NAME-$VERSION-macOS$PACKAGE_SUFFIX.zip"
+(cd "$DIST_DIR" && zip -q -r -y "$FINAL_ZIP" "$APP_NAME.app")
+echo "✓ ZIP 发布包已生成: $FINAL_ZIP"
 
 echo ""
 echo "=========================================="
@@ -152,5 +169,5 @@ echo "1. 应用程序: $APP_BUNDLE"
 if [ -f "$FINAL_DMG" ]; then
     echo "2. 安装镜像: $FINAL_DMG"
 fi
-echo "3. 压缩包:   $DIST_DIR/$APP_NAME-$VERSION-macOS.zip"
+echo "3. 压缩包:   $FINAL_ZIP"
 echo "=========================================="

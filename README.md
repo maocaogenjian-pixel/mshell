@@ -51,6 +51,18 @@ chmod +x ./scripts/package_macos.sh
 ./scripts/package_macos.sh
 ```
 
+打包 Intel Mac 版本，使用专用脚本（固定为 `darwin/amd64`，支持在 Intel 或 M 系列 Mac 上运行）：
+
+```bash
+bash ./scripts/package_macos_intel.sh
+```
+
+需要已安装 Go 和 Xcode 命令行工具。Intel 打包脚本首次运行会自动下载、校验并编译 Intel 版 `sz/rz`，之后复用缓存，无需手动配置路径、安装 Intel Homebrew 或 Rosetta。图标与背景生成工具按本机架构运行。运行时会清理旧的 `dist/` 输出。
+
+Intel 脚本生成的安装包名称带有 `Intel` 标识：`MShell-6.0.0-Intel.dmg`、`MShell-6.0.0-macOS-Intel.zip`。
+
+macOS 安装包最低系统版本为 12.0（Go 1.25 的最低要求）；打包时会检查实际二进制的系统要求，避免新版 SDK 默认要求 macOS 26。
+
 执行后会在 `dist/` 目录下生成：
 - **`MShell.app`**：macOS 应用程序包，可直接双击运行或拖拽到 `/Applications` 文件夹；
 - **`MShell-6.0.0.dmg`**：macOS 磁盘镜像安装包（双击打开后拖拽到 Applications 安装）；
