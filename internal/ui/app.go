@@ -39,9 +39,7 @@ const (
 	nativeApplicationVersion = "V" + applicationVersion
 	maxTerminalCharacters    = 30_000
 	maxOutputQueueBytes      = 512 * 1024
-	terminalOutputFlushDelay = 60 * time.Millisecond
-	maxRenderedCharacters    = 12_000
-	maxRenderedRows          = 400
+	terminalOutputFlushDelay = time.Second / 60
 )
 
 type application struct {
@@ -125,6 +123,7 @@ type terminalTab struct {
 	outputQueue          []byte
 	outputQueueSpare     []byte
 	outputFlushScheduled bool
+	outputLastFlush      time.Time
 
 	resizeMu       sync.Mutex
 	resizeTimer    *time.Timer
@@ -1883,7 +1882,6 @@ func (a *application) selectTab(tabID string) {
 		styles := tab.output.StylesSlice()
 		cursorRow, cursorColumn := tab.output.CursorPosition()
 		fullScreen := tab.output.IsAlternateScreen()
-		chars, styles, cursorRow, cursorColumn = terminalRenderWindow(chars, styles, cursorRow, cursorColumn, fullScreen)
 		tab.outputMu.Unlock()
 		updateTerminalGrid(tab.terminal, chars, styles, fullScreen)
 		a.updateTabTerminalCursorAt(tab, cursorRow, cursorColumn)
@@ -2159,8 +2157,8 @@ func (a *application) connectSession(s config.Session, hostApproved bool) {
 	a.connectSessionInTab(tab, s, hostApproved)
 }
 
-// Replace the focused terminal in place. A fresh tab object isolates pending
-// output and disconnect callbacks from the previous session.
+// Reuse only an empty placeholder; preserve existing terminals and their history.
+// A fresh tab object isolates pending callbacks from a reused placeholder.
 func (a *application) prepareConnectionTab(s config.Session) *terminalTab {
 	connName := s.Name
 	if connName == "" {
@@ -2170,10 +2168,14 @@ func (a *application) prepareConnectionTab(s config.Session) *terminalTab {
 	tab := a.createTab(connName, "ssh", s)
 	tab.statusDotColor = statusConnectingColor
 	previous := a.activeTab()
+	reuse := previous != nil && previous.kind == "" && previous.client == nil
 	index := len(a.tabs)
 	for i, candidate := range a.tabs {
 		if candidate == previous {
 			index = i
+			if !reuse {
+				index++
+			}
 			break
 		}
 	}
@@ -2181,7 +2183,7 @@ func (a *application) prepareConnectionTab(s config.Session) *terminalTab {
 	copy(a.tabs[index+1:], a.tabs[index:])
 	a.tabs[index] = tab
 	a.selectTab(tab.id)
-	if previous != nil {
+	if reuse {
 		a.closeTab(previous.id)
 	}
 	return tab
@@ -2557,7 +2559,9 @@ func updateTerminalGrid(term *interactiveTerminal, chars []rune, styles []sshcli
 		term.clearSelection()
 	}
 	selected := term.selectedText()
-	// Keep the logical output intact so changing the viewport can reflow it.
+	// Keep all retained history so the user can scroll through it and resizing
+	// can reflow it. TerminalBuffer bounds storage; a second display-only cut
+	// can hide whole long records and collapse the scrollable area to one line.
 	term.renderCharacters = append(term.renderCharacters[:0], chars...)
 	term.renderStyles = append(term.renderStyles[:0], styles...)
 	term.renderFullScreen = fullScreen
@@ -2565,7 +2569,7 @@ func updateTerminalGrid(term *interactiveTerminal, chars []rune, styles []sshcli
 	if !fullScreen {
 		columns = terminalWrapColumns(term.Size())
 	}
-	chars, styles, term.displayRowStarts = wrapTerminalOutput(term.renderCharacters, term.renderStyles, columns)
+	chars, styles, term.displayRowStarts = term.wrapBuffer.wrap(term.renderCharacters, term.renderStyles, columns)
 	var previousRows []uint64
 	var previousOffset fyne.Position
 	var rowHeight float32
@@ -2587,6 +2591,10 @@ func updateTerminalGrid(term *interactiveTerminal, chars []rune, styles []sshcli
 		term.Refresh()
 		if fullScreen && term.scrollViewport != nil {
 			term.scrollViewport.ScrollToOffset(fyne.Position{})
+		} else if followOutput {
+			safeScrollToBottom(term)
+		} else if len(previousRows) > 0 {
+			term.scrollViewport.ScrollToOffset(previousOffset)
 		}
 		term.refreshVisibleRows()
 	}()
@@ -2595,7 +2603,6 @@ func updateTerminalGrid(term *interactiveTerminal, chars []rune, styles []sshcli
 			term.Rows[row].Cells = nil
 		}
 		term.Rows = []widget.TextGridRow{{Cells: nil, Style: defaultTerminalGridStyle}}
-		term.Refresh()
 		return
 	}
 	rowCount := 1
@@ -2623,6 +2630,8 @@ func updateTerminalGrid(term *interactiveTerminal, chars []rune, styles []sshcli
 
 	row := 0
 	cells := term.Rows[row].Cells[:0]
+	var lastStyle sshclient.TerminalStyle
+	var gridStyle widget.TextGridStyle
 
 	for index, character := range chars {
 		if character == '\n' {
@@ -2632,117 +2641,38 @@ func updateTerminalGrid(term *interactiveTerminal, chars []rune, styles []sshcli
 			continue
 		}
 
-		var style widget.TextGridStyle
-		if index < len(styles) && styles[index] != (sshclient.TerminalStyle{}) {
-			style = getTerminalGridStyle(styles[index])
+		var style sshclient.TerminalStyle
+		if index < len(styles) {
+			style = styles[index]
+		}
+		// ANSI attributes usually span whole runs. Resolve them once per run
+		// instead of taking the shared style-cache lock for every colored cell.
+		if style != lastStyle {
+			gridStyle = nil
+			if style != (sshclient.TerminalStyle{}) {
+				gridStyle = getTerminalGridStyle(style)
+			}
+			lastStyle = style
 		}
 
 		width := runewidth.RuneWidth(character)
 		if width < 1 {
 			width = 1
 		}
-		cells = append(cells, widget.TextGridCell{Rune: character, Style: style})
+		cells = append(cells, widget.TextGridCell{Rune: character, Style: gridStyle})
 		for offset := 1; offset < width; offset++ {
-			cells = append(cells, widget.TextGridCell{Rune: ' ', Style: style})
+			cells = append(cells, widget.TextGridCell{Rune: ' ', Style: gridStyle})
 		}
 	}
 	term.Rows[row] = widget.TextGridRow{Cells: compactTerminalCells(cells), Style: defaultTerminalGridStyle}
 
 	if len(previousRows) > 0 {
-		// The render window drops older rows when history reaches its limit.
+		// TerminalBuffer drops older text when history reaches its limit.
 		// Compensate for those removed rows to keep the same output in view.
 		term.currentRowSignatures = term.rowSignatures(term.currentRowSignatures)
 		removed := removedTerminalRows(previousRows, term.currentRowSignatures)
 		previousOffset.Y = fyne.Max(0, previousOffset.Y-float32(removed)*rowHeight)
-		term.scrollViewport.ScrollToOffset(previousOffset)
 	}
-	if !fullScreen && followOutput {
-		term.Refresh()
-		safeScrollToBottom(term)
-	} else {
-		term.Refresh()
-	}
-}
-
-// terminalRenderWindow separates scrollback storage from the live TextGrid.
-// Fyne recalculates grid layout from every supplied row on each refresh, so
-// feeding it the complete history makes continuous output progressively more
-// expensive. Keep a useful recent window in the widget while TerminalBuffer
-// remains responsible for the larger bounded history.
-func terminalRenderWindow(chars []rune, styles []sshclient.TerminalStyle, cursorRow, cursorColumn int, fullScreen bool) ([]rune, []sshclient.TerminalStyle, int, int) {
-	if fullScreen || (len(chars) <= maxRenderedCharacters && cursorRow < maxRenderedRows) {
-		return chars, styles, cursorRow, cursorColumn
-	}
-
-	start := 0
-	if len(chars) > maxRenderedCharacters {
-		start = len(chars) - maxRenderedCharacters
-		// Prefer beginning on a complete line, but never discard the whole
-		// window just because a long log record ends with a newline. Retain its
-		// tail in that case so continuous output does not flash an empty screen.
-		for i := start; i < len(chars); i++ {
-			if chars[i] == '\n' {
-				if i+1 < len(chars) {
-					start = i + 1
-				}
-				break
-			}
-		}
-	}
-
-	rowsSeen := 0
-	rowStart := 0
-	for i := len(chars) - 1; i >= 0; i-- {
-		if chars[i] != '\n' {
-			continue
-		}
-		rowsSeen++
-		if rowsSeen == maxRenderedRows {
-			rowStart = i + 1
-			break
-		}
-	}
-	if rowStart > start {
-		start = rowStart
-	}
-	if start == 0 {
-		return chars, styles, cursorRow, cursorColumn
-	}
-
-	removedRows := 0
-	for _, character := range chars[:start] {
-		if character == '\n' {
-			removedRows++
-		}
-	}
-	// Cursor-addressed output outside the recent window must remain intact.
-	if cursorRow < removedRows {
-		return chars, styles, cursorRow, cursorColumn
-	}
-	if chars[start-1] != '\n' && cursorRow == removedRows {
-		removedColumns := 0
-		lineStart := start - 1
-		for lineStart >= 0 && chars[lineStart] != '\n' {
-			lineStart--
-		}
-		for _, character := range chars[lineStart+1 : start] {
-			width := runewidth.RuneWidth(character)
-			if width < 1 {
-				width = 1
-			}
-			removedColumns += width
-		}
-		cursorColumn -= removedColumns
-		if cursorColumn < 0 {
-			cursorColumn = 0
-		}
-	}
-	if start < len(styles) {
-		styles = styles[start:]
-	} else {
-		styles = nil
-	}
-	return chars[start:], styles, cursorRow - removedRows, cursorColumn
 }
 
 func styleTerminalGridRunes(term *interactiveTerminal, chars []rune, styles []sshclient.TerminalStyle) {
@@ -2777,7 +2707,6 @@ func (a *application) appendTabOutputBytes(tab *terminalTab, data []byte) {
 	styles := tab.output.StylesSlice()
 	cursorRow, cursorColumn := tab.output.CursorPosition()
 	fullScreen := tab.output.IsAlternateScreen()
-	chars, styles, cursorRow, cursorColumn = terminalRenderWindow(chars, styles, cursorRow, cursorColumn, fullScreen)
 	tab.outputMu.Unlock()
 
 	if a.activeTab() != tab {
@@ -2943,12 +2872,31 @@ func (a *application) queueTabOutput(tab *terminalTab, data []byte) {
 		return
 	}
 	tab.outputFlushScheduled = true
+	delay := terminalOutputDelay(tab.outputLastFlush, time.Now())
 	tab.outputQueueMu.Unlock()
-	time.AfterFunc(terminalOutputFlushDelay, func() {
-		fyne.Do(func() {
-			a.flushTabOutputQueue(tab)
-		})
-	})
+	a.scheduleTabOutputFlush(tab, delay)
+}
+
+// Echo isolated keystrokes immediately, but coalesce sustained output to one
+// UI update per frame. Measure from the start of the last flush so rendering
+// time does not add another full frame of latency.
+func terminalOutputDelay(lastFlush, now time.Time) time.Duration {
+	delay := terminalOutputFlushDelay - now.Sub(lastFlush)
+	if lastFlush.IsZero() || delay < 0 {
+		return 0
+	}
+	return delay
+}
+
+func (a *application) scheduleTabOutputFlush(tab *terminalTab, delay time.Duration) {
+	flush := func() {
+		fyne.Do(func() { a.flushTabOutputQueue(tab) })
+	}
+	if delay <= 0 {
+		flush()
+	} else {
+		time.AfterFunc(delay, flush)
+	}
 }
 
 func (a *application) flushTabOutputQueue(tab *terminalTab) {
@@ -2962,6 +2910,7 @@ func (a *application) flushTabOutputQueue(tab *terminalTab) {
 		return
 	}
 	data := tab.outputQueue
+	tab.outputLastFlush = time.Now()
 	tab.outputQueue = tab.outputQueueSpare[:0]
 	tab.outputQueueSpare = nil
 	tab.outputQueueMu.Unlock()
@@ -2974,12 +2923,9 @@ func (a *application) flushTabOutputQueue(tab *terminalTab) {
 		tab.outputQueueSpare = data[:0]
 	}
 	if len(tab.outputQueue) > 0 {
+		delay := terminalOutputDelay(tab.outputLastFlush, time.Now())
 		tab.outputQueueMu.Unlock()
-		time.AfterFunc(terminalOutputFlushDelay, func() {
-			fyne.Do(func() {
-				a.flushTabOutputQueue(tab)
-			})
-		})
+		a.scheduleTabOutputFlush(tab, delay)
 		return
 	}
 	tab.outputFlushScheduled = false

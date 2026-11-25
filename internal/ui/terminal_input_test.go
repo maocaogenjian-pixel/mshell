@@ -141,6 +141,68 @@ func TestTerminalDragSelectAndCopy(t *testing.T) {
 	}
 }
 
+func TestTerminalDoubleTapSelectsWord(t *testing.T) {
+	app := test.NewApp()
+	defer app.Quit()
+	terminal := newInteractiveTerminal(nil)
+	window := test.NewWindow(terminal)
+	defer window.Close()
+	window.Resize(fyne.NewSize(400, 200))
+	for _, tc := range []struct {
+		name, text string
+		row, col   int
+		want       string
+	}{
+		{"middle", "hello world!", 0, 8, "world"},
+		{"first", "hello world!", 0, 0, "hello"},
+		{"identifier", "(hello_123)", 0, 7, "hello_123"},
+		{"punctuation", "hello,world", 0, 5, ","},
+		{"spaces", "hello  world", 0, 5, "  "},
+		{"wide padding", "hello 中文!", 0, 9, "中文"},
+		{"hard newline", "hello\nworld", 1, 2, "world"},
+		{"past end", "hello", 0, 8, ""},
+		{"empty", "", 0, 0, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			updateTerminalGrid(terminal, []rune(tc.text), nil, true)
+			position := terminal.PositionForCursorLocation(tc.row, tc.col).Add(fyne.NewPos(1, 1))
+			mouse := &desktop.MouseEvent{PointEvent: fyne.PointEvent{Position: position}, Button: desktop.MouseButtonPrimary}
+			for range 2 {
+				terminal.MouseDown(mouse)
+				terminal.MouseUp(mouse)
+			}
+			terminal.DoubleTapped(&mouse.PointEvent)
+			if got := terminal.selectedText(); got != tc.want {
+				t.Fatalf("selection = %q, want %q", got, tc.want)
+			}
+			clipboard := test.NewClipboard()
+			terminal.TypedShortcut(&fyne.ShortcutCopy{Clipboard: clipboard})
+			if got := clipboard.Content(); got != tc.want {
+				t.Fatalf("copied text = %q, want %q", got, tc.want)
+			}
+			if tc.want != "" && len(terminal.selectionStyles) == 0 {
+				t.Fatal("double-tapped word has no highlight")
+			}
+		})
+	}
+}
+
+func TestTerminalDoubleTapSelectsWordAcrossSoftWrap(t *testing.T) {
+	app := test.NewApp()
+	defer app.Quit()
+	terminal := newInteractiveTerminal(nil)
+	cell := terminalCellSize()
+	terminal.Resize(fyne.NewSize(cell.Width*5, cell.Height*5))
+	updateTerminalGrid(terminal, []rune("abcdefghijX\nnext"), nil, false)
+	for _, point := range []terminalPoint{{0, 2}, {1, 2}, {2, 0}} {
+		position := terminal.PositionForCursorLocation(point.row, point.column).Add(fyne.NewPos(1, 1))
+		terminal.DoubleTapped(&fyne.PointEvent{Position: position})
+		if got := terminal.selectedText(); got != "abcdefghijX" {
+			t.Fatalf("double tap at %v selected %q", point, got)
+		}
+	}
+}
+
 func TestTerminalSelectionPreservesStylesAndSurvivesAppend(t *testing.T) {
 	app := test.NewApp()
 	defer app.Quit()
@@ -249,15 +311,20 @@ func TestTerminalCopyShortcutDoesNotSendInterrupt(t *testing.T) {
 	window.Resize(fyne.NewSize(300, 150))
 	clipboard := test.NewClipboard()
 	terminal.clipboardSource = func() fyne.Clipboard { return clipboard }
-	terminal.SetText("output")
+	terminal.SetText("output" + strings.Repeat("\nprevious output", 40))
+	terminal.scrollViewport.ScrollToTop()
 	terminal.selectionEnd = terminalPoint{0, 6}
 	terminal.highlightSelection()
+	before := terminal.scrollViewport.Offset
 	terminal.TypedShortcut(&desktop.CustomShortcut{KeyName: fyne.KeyC, Modifier: fyne.KeyModifierControl})
 	if len(received) != 0 {
 		t.Fatalf("copy sent input: %q", received)
 	}
 	if clipboard.Content() != "output" {
 		t.Fatal("Ctrl+C did not copy")
+	}
+	if terminal.scrollViewport.Offset != before || terminal.selectedText() != "output" {
+		t.Fatal("copy changed the history viewport or selection")
 	}
 	terminal.clearSelection()
 	terminal.TypedShortcut(&desktop.CustomShortcut{KeyName: fyne.KeyC, Modifier: fyne.KeyModifierControl})
@@ -316,12 +383,31 @@ func TestTerminalOutputKeepsScrolledViewport(t *testing.T) {
 	}
 }
 
-func TestTerminalEnterReturnsFromScrollback(t *testing.T) {
+func TestTerminalInputReturnsFromScrollback(t *testing.T) {
 	app := test.NewApp()
 	defer app.Quit()
-	for _, key := range []fyne.KeyName{fyne.KeyReturn, fyne.KeyEnter} {
+	inputs := []struct {
+		name, want string
+		typeInput  func(*interactiveTerminal)
+	}{
+		{"return", "\r", func(t *interactiveTerminal) { t.TypedKey(&fyne.KeyEvent{Name: fyne.KeyReturn}) }},
+		{"enter", "\r", func(t *interactiveTerminal) { t.TypedKey(&fyne.KeyEvent{Name: fyne.KeyEnter}) }},
+		{"letter", "a", func(t *interactiveTerminal) { t.TypedRune('a') }},
+		{"Chinese", "中", func(t *interactiveTerminal) { t.TypedRune('中') }},
+		{"backspace", "\x7f", func(t *interactiveTerminal) { t.TypedKey(&fyne.KeyEvent{Name: fyne.KeyBackspace}) }},
+		{"arrow", "\x1b[D", func(t *interactiveTerminal) { t.TypedKey(&fyne.KeyEvent{Name: fyne.KeyLeft}) }},
+		{"paste", "pasted text", func(t *interactiveTerminal) {
+			clipboard := test.NewClipboard()
+			clipboard.SetContent("pasted text")
+			t.TypedShortcut(&fyne.ShortcutPaste{Clipboard: clipboard})
+		}},
+		{"control", "\x01", func(t *interactiveTerminal) {
+			t.TypedShortcut(&desktop.CustomShortcut{KeyName: fyne.KeyA, Modifier: fyne.KeyModifierControl})
+		}},
+	}
+	for _, input := range inputs {
 		for _, selected := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/selected=%v", key, selected), func(t *testing.T) {
+			t.Run(fmt.Sprintf("%s/selected=%v", input.name, selected), func(t *testing.T) {
 				var received []byte
 				terminal := newInteractiveTerminal(nil)
 				window := test.NewWindow(terminal)
@@ -329,6 +415,7 @@ func TestTerminalEnterReturnsFromScrollback(t *testing.T) {
 				window.Resize(fyne.NewSize(300, 150))
 				text := strings.Repeat("previous output\n", 40) + "$ "
 				terminal.SetText(text)
+				terminal.cursorRow, terminal.cursorColumn = 40, 2
 				scroll := terminal.scrollViewport
 				scroll.ScrollToTop()
 				if selected {
@@ -342,24 +429,61 @@ func TestTerminalEnterReturnsFromScrollback(t *testing.T) {
 				}
 				terminal.onInput = func(data []byte) {
 					if !terminal.followingOutput() {
-						t.Fatal("enter did not restore the viewport before sending input")
+						t.Fatal("input did not restore the viewport before sending")
 					}
 					received = append(received, data...)
 				}
-				terminal.TypedKey(&fyne.KeyEvent{Name: key})
-				if string(received) != "\r" {
-					t.Fatalf("enter input = %q, want carriage return", received)
+				input.typeInput(terminal)
+				if string(received) != input.want {
+					t.Fatalf("input = %q, want %q", received, input.want)
 				}
 				if terminal.selectedText() != "" || terminal.selecting || len(terminal.selectionBackground.Objects) != 0 {
-					t.Fatal("enter retained the history selection")
+					t.Fatal("input retained the history selection")
 				}
 				before := scroll.Offset.Y
 				updateTerminalGrid(terminal, []rune(text+"\nnew output\n$ "), nil, false)
 				if scroll.Offset.Y <= before || !terminal.followingOutput() {
-					t.Fatal("output after enter did not follow the prompt")
+					t.Fatal("output after input did not follow the prompt")
 				}
 			})
 		}
+	}
+}
+
+func TestTerminalInputRevealsActualFullScreenCursor(t *testing.T) {
+	app := test.NewApp()
+	defer app.Quit()
+	for _, cursor := range []terminalPoint{{5, 60}, {30, 2}} {
+		t.Run(fmt.Sprintf("row=%d/column=%d", cursor.row, cursor.column), func(t *testing.T) {
+			terminal := newInteractiveTerminal(nil)
+			window := test.NewWindow(terminal)
+			defer window.Close()
+			window.Resize(fyne.NewSize(300, 150))
+			updateTerminalGrid(terminal, []rune(strings.Repeat(strings.Repeat("x", 80)+"\n", 40)), nil, true)
+			terminal.cursorRow, terminal.cursorColumn = cursor.row, cursor.column
+			scroll := terminal.scrollViewport
+			if cursor.row < 20 {
+				scroll.ScrollToBottom()
+			} else {
+				scroll.ScrollToOffset(fyne.NewPos(300, 0))
+			}
+			terminal.onInput = func(data []byte) {
+				position := terminal.PositionForCursorLocation(cursor.row, cursor.column)
+				cell := terminalCellSize()
+				if position.X < 0 || position.Y < 0 || position.X+cell.Width > scroll.Size().Width+1 || position.Y+cell.Height > scroll.Size().Height+1 {
+					t.Fatalf("cursor is outside viewport before sending: position=%v viewport=%v", position, scroll.Size())
+				}
+			}
+			terminal.TypedRune('a')
+			if terminal.followingOutput() {
+				t.Fatal("input jumped to the bottom instead of the full-screen cursor")
+			}
+			before := scroll.Offset
+			terminal.TypedRune('b')
+			if scroll.Offset != before {
+				t.Fatal("input moved the viewport when the cursor was already visible")
+			}
+		})
 	}
 }
 

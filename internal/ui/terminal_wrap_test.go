@@ -76,3 +76,36 @@ func TestTerminalWrapLeavesAlternateScreenCoordinatesIntact(t *testing.T) {
 		t.Fatalf("alternate screen cursor = (%d, %d)", row, col)
 	}
 }
+
+func TestTerminalReflowDoesNotRetainPreviousColorsOrRows(t *testing.T) {
+	app := test.NewApp()
+	defer app.Quit()
+	terminal := newInteractiveTerminal(nil)
+	cell := terminalCellSize()
+	terminal.Resize(fyne.NewSize(cell.Width*4, cell.Height*6))
+	var buffer sshclient.TerminalBuffer
+	buffer.Process([]byte("\x1b[31m中文abcdef\x1b[0m"))
+	updateTerminalGrid(terminal, buffer.CharactersSlice(), buffer.StylesSlice(), false)
+	if got := terminal.Text(); got != "中文\nabcd\nef" {
+		t.Fatalf("colored wrapped output = %q", got)
+	}
+	terminal.Resize(fyne.NewSize(cell.Width*12, cell.Height*6))
+	if terminal.Rows[0].Cells[4].Style == nil {
+		t.Fatal("resize lost the output color")
+	}
+	// Switch through an unwrapped full screen and then reuse the old workspace
+	// for short plain output. Neither old styles nor row mappings may leak.
+	updateTerminalGrid(terminal, []rune("full screen"), nil, true)
+	updateTerminalGrid(terminal, []rune("ok"), nil, false)
+	if got := terminal.Text(); got != "ok" || len(terminal.Rows) != 1 {
+		t.Fatalf("plain output = %q, rows = %d", got, len(terminal.Rows))
+	}
+	for _, cell := range terminal.Rows[0].Cells {
+		if cell.Style != nil {
+			t.Fatal("plain output retained a previous color")
+		}
+	}
+	if row, col := terminal.displayCursor(0, 2); row != 0 || col != 2 {
+		t.Fatalf("plain output cursor = (%d, %d)", row, col)
+	}
+}

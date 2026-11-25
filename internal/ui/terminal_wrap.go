@@ -31,7 +31,20 @@ func terminalWrapColumns(size fyne.Size) int {
 // Row starts map display rows back to logical output. Soft breaks do not
 // change the terminal buffer, ANSI cursor addressing, or copied text.
 func wrapTerminalOutput(chars []rune, styles []sshclient.TerminalStyle, columns int) ([]rune, []sshclient.TerminalStyle, []terminalPoint) {
-	starts := []terminalPoint{{}}
+	var buffer terminalWrapBuffer
+	return buffer.wrap(chars, styles, columns)
+}
+
+// Reuse the reflow workspace across output frames. In particular, a styled
+// scrollback window otherwise allocates a large style slice on every update.
+type terminalWrapBuffer struct {
+	characters []rune
+	styles     []sshclient.TerminalStyle
+	starts     []terminalPoint
+}
+
+func (b *terminalWrapBuffer) wrap(chars []rune, styles []sshclient.TerminalStyle, columns int) ([]rune, []sshclient.TerminalStyle, []terminalPoint) {
+	starts := append(b.starts[:0], terminalPoint{})
 	if columns <= 0 {
 		row := 0
 		for _, character := range chars {
@@ -40,12 +53,19 @@ func wrapTerminalOutput(chars []rune, styles []sshclient.TerminalStyle, columns 
 				starts = append(starts, terminalPoint{row: row})
 			}
 		}
+		b.starts = starts
 		return chars, styles, starts
 	}
-	wrapped := make([]rune, 0, len(chars))
+	wrapped := b.characters[:0]
+	if cap(wrapped) < len(chars) {
+		wrapped = make([]rune, 0, len(chars))
+	}
 	var wrappedStyles []sshclient.TerminalStyle
 	if len(styles) > 0 {
-		wrappedStyles = make([]sshclient.TerminalStyle, 0, len(chars))
+		wrappedStyles = b.styles[:0]
+		if cap(wrappedStyles) < len(chars) {
+			wrappedStyles = make([]sshclient.TerminalStyle, 0, len(chars))
+		}
 	}
 	appendCharacter := func(character rune, style sshclient.TerminalStyle) {
 		wrapped = append(wrapped, character)
@@ -78,6 +98,10 @@ func wrapTerminalOutput(chars []rune, styles []sshclient.TerminalStyle, columns 
 		appendCharacter(character, style)
 		logicalColumn += width
 		displayColumn += width
+	}
+	b.characters, b.starts = wrapped, starts
+	if wrappedStyles != nil {
+		b.styles = wrappedStyles
 	}
 	return wrapped, wrappedStyles, starts
 }

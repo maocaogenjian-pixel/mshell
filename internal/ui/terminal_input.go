@@ -3,6 +3,7 @@ package ui
 import (
 	"image/color"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"fyne.io/fyne/v2"
@@ -23,6 +24,7 @@ type interactiveTerminal struct {
 	renderCharacters        []rune
 	renderStyles            []sshclient.TerminalStyle
 	renderFullScreen        bool
+	wrapBuffer              terminalWrapBuffer
 	displayRowStarts        []terminalPoint
 	cursorRow, cursorColumn int
 	cursor                  *canvas.Rectangle
@@ -115,14 +117,6 @@ func (t *interactiveTerminal) TypedKey(event *fyne.KeyEvent) {
 		return
 	}
 	if sequence, ok := terminalKeySequences[event.Name]; ok {
-		if event.Name == fyne.KeyReturn || event.Name == fyne.KeyEnter {
-			// Resume following before sending input, even if the remote shell
-			// takes time to respond or a history selection was still active.
-			t.clearSelection()
-			t.Refresh()
-			safeScrollToBottom(t)
-			t.refreshVisibleRows()
-		}
 		t.send([]byte(sequence))
 	}
 }
@@ -214,7 +208,48 @@ func modifiedKeySequence(key fyne.KeyName, modifiers fyne.KeyModifier) string {
 
 func (t *interactiveTerminal) send(data []byte) {
 	if t.onInput != nil && len(data) > 0 {
+		t.revealInputCursor()
 		t.onInput(data)
+	}
+}
+
+// Reveal the current input position before sending any keyboard or paste
+// input, without waiting for the shell to echo it. Copying a selection does
+// not pass through send, so it keeps the history viewport and selection.
+func (t *interactiveTerminal) revealInputCursor() {
+	if t.selecting || t.selectedText() != "" {
+		t.clearSelection()
+		t.Refresh()
+	}
+	scroll := t.scrollViewport
+	if scroll == nil || scroll.Content == nil {
+		return
+	}
+	row, column := t.displayCursor(t.cursorRow, t.cursorColumn)
+	position := t.PositionForCursorLocation(row, column).Add(scroll.Offset)
+	cell := terminalCellSize()
+	contentSize := scroll.Content.MinSize()
+	bottom := position.Y + cell.Height
+	if row == len(t.Rows)-1 {
+		// Include the descender padding so typing at the shell prompt also
+		// resumes following subsequent output.
+		bottom = fyne.Max(bottom, contentSize.Height)
+	}
+	offset := scroll.Offset
+	if position.Y < offset.Y {
+		offset.Y = position.Y
+	} else if bottom > offset.Y+scroll.Size().Height {
+		offset.Y = bottom - scroll.Size().Height
+	}
+	if position.X < offset.X {
+		offset.X = position.X
+	} else if position.X+cell.Width > offset.X+scroll.Size().Width {
+		offset.X = position.X + cell.Width - scroll.Size().Width
+	}
+	if offset != scroll.Offset {
+		scroll.Content.Resize(fyne.NewSize(fyne.Max(contentSize.Width, scroll.Size().Width), fyne.Max(contentSize.Height, scroll.Size().Height)))
+		scroll.ScrollToOffset(offset)
+		t.refreshVisibleRows()
 	}
 }
 
@@ -276,6 +311,72 @@ func (t *interactiveTerminal) MouseDown(event *desktop.MouseEvent) {
 	t.selectionEnd = t.selectionAnchor
 	t.selecting = true
 	t.Refresh()
+}
+
+func (t *interactiveTerminal) DoubleTapped(event *fyne.PointEvent) {
+	t.Tapped(event)
+	t.clearSelection()
+	defer t.Refresh()
+	point := t.pointAt(event.Position)
+	if len(t.Rows) == 0 || point.column >= len(t.Rows[point.row].Cells) {
+		return
+	}
+
+	// Search the whole logical line, including any soft-wrapped display rows.
+	first, last := point.row, point.row
+	for first > 0 && first < len(t.displayRowStarts) && t.displayRowStarts[first].column > 0 {
+		first--
+	}
+	for last+1 < len(t.Rows) && last+1 < len(t.displayRowStarts) && t.displayRowStarts[last+1].column > 0 {
+		last++
+	}
+	type character struct {
+		value      rune
+		start, end terminalPoint
+	}
+	var characters []character
+	hit := -1
+	for row := first; row <= last; row++ {
+		for column := 0; column < len(t.Rows[row].Cells); {
+			value := t.Rows[row].Cells[column].Rune
+			width := runewidth.RuneWidth(value)
+			if width < 1 {
+				width = 1
+			}
+			start := terminalPoint{row, column}
+			end := terminalPoint{row, min(column+width, len(t.Rows[row].Cells))}
+			if start == point {
+				hit = len(characters)
+			}
+			characters = append(characters, character{value, start, end})
+			column += width
+		}
+	}
+	if hit < 0 {
+		return
+	}
+	// Letters, digits, combining marks and underscores form words. Keep
+	// punctuation separate so surrounding quotes and delimiters are excluded.
+	class := func(value rune) int {
+		if value == 0 || unicode.IsSpace(value) {
+			return 0
+		}
+		if value == '_' || unicode.IsLetter(value) || unicode.IsDigit(value) || unicode.IsMark(value) {
+			return 1
+		}
+		return 2
+	}
+	from, to := hit, hit
+	if kind := class(characters[hit].value); kind != 2 {
+		for from > 0 && class(characters[from-1].value) == kind {
+			from--
+		}
+		for to+1 < len(characters) && class(characters[to+1].value) == kind {
+			to++
+		}
+	}
+	t.selectionAnchor, t.selectionEnd = characters[from].start, characters[to].end
+	t.highlightSelection()
 }
 
 func (t *interactiveTerminal) MouseUp(event *desktop.MouseEvent) {

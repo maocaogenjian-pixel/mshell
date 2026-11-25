@@ -341,32 +341,36 @@ func TestAppendBoundedKeepsNewestOutput(t *testing.T) {
 	}
 }
 
-func TestTerminalRenderWindowBoundsLiveGrid(t *testing.T) {
-	var output strings.Builder
-	for i := 0; i < maxRenderedRows+50; i++ {
-		output.WriteString("line\n")
+func TestTerminalRetainedHistoryIsAllScrollable(t *testing.T) {
+	app := test.NewApp()
+	defer app.Quit()
+	terminal := newInteractiveTerminal(nil)
+	window := test.NewWindow(terminal)
+	defer window.Close()
+	window.Resize(fyne.NewSize(600, 150))
+	tab := &terminalTab{id: "history", terminal: terminal}
+	tab.output.MaxCharacters = maxTerminalCharacters
+	a := &application{tabs: []*terminalTab{tab}, activeTabID: tab.id}
+	for i := 0; i < 2000; i++ {
+		a.appendTabOutput(tab, fmt.Sprintf("line %04d: previous output\r\n", i))
 	}
-	chars := []rune(output.String())
-	styles := make([]sshclient.TerminalStyle, len(chars))
-
-	renderedChars, renderedStyles, cursorRow, _ := terminalRenderWindow(chars, styles, maxRenderedRows+50, 4, false)
-	if rows := strings.Count(string(renderedChars), "\n") + 1; rows > maxRenderedRows {
-		t.Fatalf("rendered rows = %d, want at most %d", rows, maxRenderedRows)
+	retained := tab.output.Text()
+	if len(tab.output.CharactersSlice()) > maxTerminalCharacters {
+		t.Fatal("output exceeded the history buffer limit")
 	}
-	if len(renderedStyles) != len(renderedChars) {
-		t.Fatalf("rendered styles = %d, chars = %d", len(renderedStyles), len(renderedChars))
+	if got := string(terminal.renderCharacters); got != retained {
+		t.Fatal("the display hid retained history")
 	}
-	if cursorRow >= maxRenderedRows {
-		t.Fatalf("adjusted cursor row = %d, want less than %d", cursorRow, maxRenderedRows)
+	if len(terminal.Rows) <= 400 {
+		t.Fatal("history was limited to the latest 400 rows")
 	}
-
-	longLine := []rune(strings.Repeat("x", maxRenderedCharacters+500))
-	renderedChars, _, _, cursorColumn := terminalRenderWindow(longLine, nil, 0, len(longLine), false)
-	if len(renderedChars) != maxRenderedCharacters {
-		t.Fatalf("rendered long line = %d chars, want %d", len(renderedChars), maxRenderedCharacters)
+	terminal.scrollViewport.ScrollToTop()
+	terminal.refreshVisibleRows()
+	if terminal.scrollViewport.Offset.Y != 0 || terminal.followingOutput() {
+		t.Fatal("cannot reach the oldest retained output")
 	}
-	if cursorColumn != maxRenderedCharacters {
-		t.Fatalf("adjusted cursor column = %d, want %d", cursorColumn, maxRenderedCharacters)
+	if !strings.HasPrefix(terminal.Text(), strings.SplitN(retained, "\n", 2)[0]) {
+		t.Fatal("oldest retained output is missing from the grid")
 	}
 }
 
@@ -685,33 +689,71 @@ func (m *closingMockSession) Close() error {
 	return nil
 }
 
-func TestConnectionReplacesFocusedTab(t *testing.T) {
+func TestConnectionPreservesFocusedTab(t *testing.T) {
+	for _, tc := range []struct {
+		name, kind string
+		connected  bool
+	}{
+		{"local", "local", true},
+		{"ssh", "ssh", true},
+		{"disconnected ssh", "ssh", false},
+		{"starting local", "local", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := test.NewWindow(nil)
+			defer w.Close()
+			a := &application{window: w, selected: -1}
+			a.build()
+			defer a.closeSession()
+			first := a.activeTab()
+			focused := a.createTab("focused", tc.kind, config.Session{})
+			last := a.createTab("last", "ssh", config.Session{})
+			a.tabs = append(a.tabs, focused, last)
+			a.selectTab(focused.id)
+			oldClient := &closingMockSession{}
+			if tc.connected {
+				focused.client = oldClient
+			}
+			a.appendTabOutput(focused, "existing output\n")
+			session := config.Session{Name: "new server", Host: "example.test", Port: 22}
+			replacement := a.prepareConnectionTab(session)
+			if len(a.tabs) != 4 || a.tabs[0] != first || a.tabs[1] != focused || a.tabs[2] != replacement || a.tabs[3] != last {
+				t.Fatal("connection did not open beside the focused tab")
+			}
+			if oldClient.closed || a.activeTab() != replacement || w.Canvas().Focused() != replacement.terminal {
+				t.Fatal("previous session was closed or new terminal did not receive focus")
+			}
+			if !strings.Contains(focused.terminal.Text(), "existing output") {
+				t.Fatal("previous terminal lost its output")
+			}
+			if replacement.session != session || replacement.kind != "ssh" {
+				t.Fatal("replacement lost SSH session information")
+			}
+			a.selectTab(focused.id)
+			if a.activeTab() != focused || (tc.connected && a.client != oldClient) {
+				t.Fatal("previous terminal could not be selected with its original client")
+			}
+		})
+	}
+}
+
+func TestConnectionReusesFocusedEmptyTab(t *testing.T) {
 	w := test.NewWindow(nil)
 	defer w.Close()
 	a := &application{window: w, selected: -1}
 	a.build()
 	defer a.closeSession()
-	first := a.activeTab()
-	focused := a.createTab("focused", "local", config.Session{})
+	a.closeTab(a.activeTabID)
+	empty := a.activeTab()
 	last := a.createTab("last", "ssh", config.Session{})
-	a.tabs = append(a.tabs, focused, last)
-	a.selectTab(focused.id)
-	oldClient := &closingMockSession{}
-	focused.client = oldClient
+	a.tabs = append(a.tabs, last)
 	session := config.Session{Name: "new server", Host: "example.test", Port: 22}
-	replacement := a.prepareConnectionTab(session)
-	if len(a.tabs) != 3 || a.tabs[0] != first || a.tabs[1] != replacement || a.tabs[2] != last {
-		t.Fatal("connection did not replace the focused tab in place")
+	connected := a.prepareConnectionTab(session)
+	if len(a.tabs) != 2 || a.tabs[0] != connected || a.tabs[1] != last || a.getTab(empty.id) != nil {
+		t.Fatal("connection did not reuse the focused empty tab in place")
 	}
-	if !oldClient.closed || a.activeTab() != replacement || w.Canvas().Focused() != replacement.terminal {
-		t.Fatal("previous session was not closed or replacement did not receive focus")
-	}
-	if replacement.session != session || replacement.kind != "ssh" {
-		t.Fatal("replacement lost SSH session information")
-	}
-	a.finishTabDisconnect(focused, oldClient, "local", nil)
-	if a.activeTab() != replacement || replacement.client != nil {
-		t.Fatal("old disconnect callback affected replacement")
+	if a.activeTab() != connected || w.Canvas().Focused() != connected.terminal || connected.session != session {
+		t.Fatal("new connection lost its session or focus")
 	}
 }
 
@@ -736,7 +778,8 @@ func TestDisconnectPreservesSessionAndFocus(t *testing.T) {
 	if tab.client != nil || a.client != nil || tab.session != session || tab.kind != "ssh" {
 		t.Fatal("disconnected tab must retain its session for reconnect")
 	}
-	if w.Canvas().Focused() != tab.terminal || !strings.Contains(tab.terminal.Text(), "按回车重新连接") {
+	// Match logical output: a narrow viewport can soft-wrap the reconnect prompt.
+	if w.Canvas().Focused() != tab.terminal || !strings.Contains(string(tab.terminal.renderCharacters), "按回车重新连接") {
 		t.Fatal("disconnected terminal should have keyboard focus and reconnect prompt")
 	}
 }
