@@ -112,4 +112,8 @@ fyne-cross linux -arch=amd64 ./cmd/mshell
 
 协议接入使用 trzsz-go，本地协议工具使用 lrzsz。应用包附带 lrzsz 的 `COPYING` 文件。 [trzsz-go](https://github.com/trzsz/trzsz-go) · [lrzsz](https://github.com/UweOhse/lrzsz)
 
-仓库内的 trzsz-go 副本附有许可证和本地修改记录。 [MIT 许可证](third_party/trzsz-go/LICENSE) · [补丁说明](third_party/trzsz-go/MSHELL-PATCHES.md)
+## 许可证
+
+MShell 采用 MIT 许可证。 [项目许可证](LICENSE)
+
+仓库内的 trzsz-go 副本附有上游许可证和本地修改记录。 [trzsz-go 许可证](third_party/trzsz-go/LICENSE) · [补丁说明](third_party/trzsz-go/MSHELL-PATCHES.md)
