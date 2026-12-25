@@ -1,5 +1,18 @@
 /bin/
+/dist/
+/fyne-cross/
+*.app/
+*.dmg
 *.log
 .DS_Store
-.idea
-dist
+.idea/
+.vscode/
+
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+sessions.json
+folders.json
+quick_commands.json
+.encryption-key

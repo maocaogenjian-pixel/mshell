@@ -13,7 +13,7 @@ MShell 是一个用 Go 编写的轻量桌面 SSH 客户端，目标是逐步实�
 - 终端支持 ANSI 基本色、256 色和 RGB 真彩色的文字与背景显示
 - 终端输出支持鼠标拖拽选取，通过 ⌘C / Ctrl+C 或右键菜单复制；未选中文字时 Ctrl+C 中断命令
 - 新连接在当前聚焦的终端标签页打开；SSH 断开后保留终端，按回车在原标签页重新连接
-- 会话配置文件权限设为 `0600`，密码和私钥密码不会写入磁盘
+- 会话配置文件权限设为 `0600`。保存的登录密码以加密形式写入配置，私钥口令仅用于当前连接
 
 当前终端区域会清理常见 ANSI 控制序列，但还不是完整的 VT100/xterm 模拟器。`vim`、`top`、方向键补全等全屏交互将在后续版本实现。
 
@@ -39,6 +39,15 @@ go test ./...
 go build -o bin/mshell ./cmd/mshell
 ```
 
+## 源码目录
+
+| 目录 | 内容 |
+| --- | --- |
+| `cmd/mshell/` | 桌面应用入口 |
+| `internal/` | 界面、终端、SSH 和会话配置 |
+| `scripts/` | macOS 打包脚本及资源生成工具 |
+| `third_party/trzsz-go/` | 项目使用的 trzsz-go 源码和本地补丁 |
+
 ## 打包成安装软件
 
 ### 1. macOS 应用程序与安装包（推荐一键打包）
@@ -47,7 +56,6 @@ go build -o bin/mshell ./cmd/mshell
 
 ```bash
 brew install lrzsz
-chmod +x ./scripts/package_macos.sh
 ./scripts/package_macos.sh
 ```
 
@@ -102,4 +110,6 @@ fyne-cross linux -arch=amd64 ./cmd/mshell
 
 服务器需要安装 `lrzsz`。macOS 应用包包含本地 `sz` / `rz` 工具；从源码运行时本机也需安装 `lrzsz`（macOS：`brew install lrzsz`；Linux：通过系统包管理器安装）。Linux 的文件选择窗口还需要 Zenity。Windows 的 sz/rz 依赖配置尚未验证。
 
-协议接入使用 [trzsz-go](https://github.com/trzsz/trzsz-go)，本地协议工具使用 [lrzsz](https://github.com/UweOhse/lrzsz)。应用包附带 lrzsz 的 COPYING 文件。
+协议接入使用 trzsz-go，本地协议工具使用 lrzsz。应用包附带 lrzsz 的 `COPYING` 文件。 [trzsz-go](https://github.com/trzsz/trzsz-go) · [lrzsz](https://github.com/UweOhse/lrzsz)
+
+仓库内的 trzsz-go 副本附有许可证和本地修改记录。 [MIT 许可证](third_party/trzsz-go/LICENSE) · [补丁说明](third_party/trzsz-go/MSHELL-PATCHES.md)

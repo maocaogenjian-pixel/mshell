@@ -32,7 +32,7 @@ rm -rf "$DIST_DIR"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
 echo "==> 2. 生成高清应用图标 (icns)..."
-GOOS="$HOST_GOOS" GOARCH="$HOST_GOARCH" go run ./scripts/gen_icon.go "$DIST_DIR/icon.png"
+GOOS="$HOST_GOOS" GOARCH="$HOST_GOARCH" go run ./scripts/gen_icon "$DIST_DIR/icon.png"
 
 ICONSET="$DIST_DIR/icon.iconset"
 mkdir -p "$ICONSET"
@@ -95,7 +95,7 @@ echo -n "APPL????" > "$CONTENTS_DIR/PkgInfo"
 
 echo "==> 5. 生成精美 DMG 背景图 (小窗口居中、MShell在左、Applications在右、中置箭头)..."
 BG_IMG="$DIST_DIR/dmg_background.png"
-GOOS="$HOST_GOOS" GOARCH="$HOST_GOARCH" go run ./scripts/gen_dmg_bg.go "$BG_IMG"
+GOOS="$HOST_GOOS" GOARCH="$HOST_GOARCH" go run ./scripts/gen_dmg_bg "$BG_IMG"
 
 echo "==> 6. 制作 DMG 安装磁盘镜像 (定制窗口布局)..."
 TEMP_DMG="$DIST_DIR/pack_temp.dmg"

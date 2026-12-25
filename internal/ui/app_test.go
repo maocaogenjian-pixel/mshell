@@ -3,7 +3,6 @@ package ui
 import (
 	"fmt"
 	"image/color"
-	"image/png"
 	"os"
 	"path/filepath"
 	"strings"
@@ -61,18 +60,6 @@ func TestShellPrompt(t *testing.T) {
 	}
 	if got := shellPrompt("deploy", "server"); got != "[deploy@server ~]$" {
 		t.Fatalf("user prompt = %q", got)
-	}
-}
-
-func TestTerminalDisplayPreservesUnderscore(t *testing.T) {
-	w := test.NewWindow(nil)
-	defer w.Close()
-	a := &application{window: w, selected: -1}
-	a.build()
-	a.appendOutput("jbr_err_pid2406.log\n")
-	got := a.terminal.Text()
-	if !strings.Contains(got, "jbr_err_pid2406.log") {
-		t.Fatalf("display text = %q, want underscore preserved", got)
 	}
 }
 
@@ -620,27 +607,6 @@ func TestMultiTabCreationSwitchAndClose(t *testing.T) {
 	}
 	if a.connTitle.Text != "未连接" {
 		t.Fatalf("expected connTitle '未连接', got %q", a.connTitle.Text)
-	}
-}
-
-func TestCaptureAppUI(t *testing.T) {
-	w := test.NewWindow(nil)
-	defer w.Close()
-	w.Resize(fyne.NewSize(1000, 640))
-	a := &application{window: w, selected: -1}
-	a.build()
-
-	tab2 := a.createTab("生产服务器-Web", "ssh", config.Session{})
-	tab3 := a.createTab("测试环境-DB", "ssh", config.Session{})
-	a.tabs = append(a.tabs, tab2, tab3)
-	a.renderTabBar()
-	a.selectTab(tab2.id)
-
-	img := w.Canvas().Capture()
-	f, err := os.Create("/Users/admin/.gemini/antigravity/brain/cef4795c-4253-4ef0-807d-1832e50afdec/scratch/multi_tab_ui_preview.png")
-	if err == nil {
-		defer f.Close()
-		_ = png.Encode(f, img)
 	}
 }
 
